@@ -38,20 +38,21 @@ var upgrader = websocket.Upgrader{
 
 // Handler serves the /media-stream and /ws/sandbox WebSocket endpoints.
 type Handler struct {
-	cfg               *config.Config
-	promptBuilder     *prompt.Builder    // Phase 3C: replaces gRPC InitializeCall
-	recordingSvc      *recording.Service // Phase 4: replaces gRPC FinalizeCall
-	store             *rstore.Store
-	db                *db.DB          // for lead lookups when Redis pending-call info is sparse
-	provider          *llm.Provider   // Phase 0: native Go LLM
-	ragClient         *rag.Client     // product knowledge lookup for Gemini Live
-	initiator         *dial.Initiator // optional: used to hang up bridge calls from browser
-	ttsKeys           map[string]string
-	log               *zap.Logger
-	sessions          sync.Map // stream_sid → *CallSession (for monitor WebSocket)
-	sessionsByCallSid sync.Map // call_sid → *CallSession (for monitor lookup during dial flow before stream_sid arrives)
-	plivoStreams      sync.Map // carrier UUID → claim preventing duplicate media sessions
-	preparedLive      sync.Map // Tata call_sid → *preparedGeminiCall while ringing
+	cfg                   *config.Config
+	promptBuilder         *prompt.Builder    // Phase 3C: replaces gRPC InitializeCall
+	recordingSvc          *recording.Service // Phase 4: replaces gRPC FinalizeCall
+	store                 *rstore.Store
+	db                    *db.DB // for lead lookups when Redis pending-call info is sparse
+	organizationSuspended func(context.Context, int64) (bool, error)
+	provider              *llm.Provider   // Phase 0: native Go LLM
+	ragClient             *rag.Client     // product knowledge lookup for Gemini Live
+	initiator             *dial.Initiator // optional: used to hang up bridge calls from browser
+	ttsKeys               map[string]string
+	log                   *zap.Logger
+	sessions              sync.Map // stream_sid → *CallSession (for monitor WebSocket)
+	sessionsByCallSid     sync.Map // call_sid → *CallSession (for monitor lookup during dial flow before stream_sid arrives)
+	plivoStreams          sync.Map // carrier UUID → claim preventing duplicate media sessions
+	preparedLive          sync.Map // Tata call_sid → *preparedGeminiCall while ringing
 }
 
 // SetInitiator wires the dial initiator after main has constructed it.
@@ -72,17 +73,22 @@ func New(
 	log *zap.Logger,
 ) *Handler {
 	var provider *llm.Provider
+	var organizationSuspended func(context.Context, int64) (bool, error)
+	if database != nil {
+		organizationSuspended = database.IsOrganizationSuspended
+	}
 	if cfg.GeminiAPIKey != "" || cfg.GroqAPIKey != "" {
 		provider = llm.NewProvider(cfg, log)
 	}
 	return &Handler{
-		cfg:           cfg,
-		promptBuilder: promptBuilder,
-		recordingSvc:  recordingSvc,
-		store:         store,
-		db:            database,
-		provider:      provider,
-		ragClient:     rag.New(cfg.RAGServiceURL, log),
+		cfg:                   cfg,
+		promptBuilder:         promptBuilder,
+		recordingSvc:          recordingSvc,
+		store:                 store,
+		db:                    database,
+		organizationSuspended: organizationSuspended,
+		provider:              provider,
+		ragClient:             rag.New(cfg.RAGServiceURL, log),
 		ttsKeys: map[string]string{
 			"elevenlabs": cfg.ElevenLabsAPIKey,
 			"sarvam":     cfg.SarvamAPIKey,
@@ -109,7 +115,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if q.Get("mode") == "inbound-sim" {
 		var err error
 		simClaims, err = dial.VerifyReceptionistTicket(h.cfg.JWTSecret, q.Get("ticket"), q.Get("stream_sid"))
-		if err != nil || q.Get("org_id") != fmt.Sprint(simClaims.OrgID) {
+		if err != nil || q.Get("org_id") != fmt.Sprint(simClaims.OrgID) ||
+			!h.userSessionValid(r.Context(), simClaims.UserID, simClaims.SessionVersion) {
 			http.Error(w, "Invalid simulator ticket", http.StatusForbidden)
 			return
 		}
@@ -160,6 +167,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer conn.Close()
+	if simClaims != nil {
+		defer h.watchUserSocket(r.Context(), conn, simClaims.OrgID, simClaims.UserID, simClaims.SessionVersion)()
+	}
 	if verifiedTata != nil {
 		conn.SetReadLimit(64 << 10)
 		_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
@@ -589,7 +599,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				languageRedirectAwaitingInterrupt := false
 				provisionalLanguage := ""
 				newOutputTurn := true
-				var plivoResampler audio.TelephonyResampler
+				var liveResampler audio.TelephonyResampler
+				diagnostic := newLiveAudioDiagnostic(h.cfg.GeminiLiveAudioDiagnosticsDir, sess.Log)
+				defer diagnostic.close()
 				queueAudio := func(packet liveAudioPacket) {
 					select {
 					case audioOut <- packet:
@@ -616,6 +628,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 				liveCallbacks := realtime.Callbacks{
+					CurrentReplyLanguage: languageGuard.Confirmed,
 					OnStartupStage: func(stage string, elapsed time.Duration) {
 						sess.LogLiveStartup(stage, zap.Int64("since_gemini_run_ms", elapsed.Milliseconds()))
 					},
@@ -645,7 +658,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 							sess.MarkFinalCloseAudioStarted()
 						}
 						if newOutputTurn {
-							plivoResampler = audio.TelephonyResampler{}
+							liveResampler = audio.TelephonyResampler{}
 							// A new model turn is the reply to the interruption. Allow
 							// its audio through after the previous turn was cancelled.
 							sess.SetBargeIn(false)
@@ -658,11 +671,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 						}
 						packet := liveAudioPacket{
 							epoch: sess.PlaybackEpoch(),
-							pcm:   audio.Decimate3x(pcm24k),
+							pcm:   liveResampler.Process(pcm24k),
 						}
-						if sess.Provider == "plivo" {
-							packet.pcm = plivoResampler.Process(pcm24k)
-						}
+						diagnostic.write(pcm24k, packet.pcm)
 						languageRedirectMu.Lock()
 						holdOutput := languageRedirectActive && languageRedirectAwaitingInterrupt
 						languageRedirectMu.Unlock()
@@ -919,7 +930,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					client = realtime.New(realtime.Config{
 						URL: h.cfg.GeminiLiveURL, APIKey: firstNonEmpty(h.cfg.GeminiLiveAPIKey, h.cfg.GeminiAPIKey),
 						AuthMode: h.cfg.GeminiLiveAuthMode, Model: h.cfg.GeminiLiveModel,
-						Voice: firstNonEmpty(sess.TTSVoiceID, h.cfg.GeminiLiveVoice), SystemPrompt: liveSystemPrompt,
+						Voice: realtime.ResolveVoice(sess.TTSVoiceID, h.cfg.GeminiLiveVoice), SystemPrompt: liveSystemPrompt,
 						Language: sess.Language, Greeting: sess.GreetingText,
 					}, liveCallbacks)
 				}
@@ -1838,7 +1849,14 @@ func (h *Handler) initializeCall(ctx context.Context, sess *CallSession) error {
 	//      the greeting with the empty-voice fallback ("Arjun"). The Sandbox
 	//      almost always hits this path, so without the swap every voice
 	//      ends up greeted as "Arjun".
-	if sess.TTSVoiceID != "" && sess.TTSVoiceID != callCtx.TTSVoiceID {
+	if callCtx.CustomOpeningGreeting {
+		agentName := callCtx.ConfiguredAgentName
+		if agentName == "" {
+			agentName = prompt.AgentPersonaName(sess.TTSVoiceID, sess.Language)
+		}
+		sess.GreetingText = strings.TrimSpace(prompt.RenderOpeningGreeting(callCtx.OpeningGreetingTemplate, callCtx.GreetingCustomerName, agentName, callCtx.GreetingCompanyName))
+	}
+	if !callCtx.CustomOpeningGreeting && callCtx.ConfiguredAgentName == "" && sess.TTSVoiceID != "" && sess.TTSVoiceID != callCtx.TTSVoiceID {
 		oldName := prompt.AgentPersonaName(callCtx.TTSVoiceID, sess.Language)
 		newName := prompt.AgentPersonaName(sess.TTSVoiceID, sess.Language)
 		if oldName != "" && newName != "" && oldName != newName {
@@ -2099,6 +2117,7 @@ func (h *Handler) finalizeCall(ctx context.Context, sess *CallSession) {
 		DurationS:   float32(time.Since(sess.CallStart).Seconds()),
 		StereoWav:   wavBytes,
 		GeminiLive:  sess.GeminiLive,
+		IsManual:    sess.IsBridge,
 		SkipCredits: sess.SkipCredits,
 		UserEmail:   sess.UserEmail,
 		IsInbound:   sess.IsInbound,

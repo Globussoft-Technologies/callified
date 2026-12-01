@@ -154,7 +154,7 @@ func (s *Server) browserCall(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ticket, err := dial.AgentTicket(s.cfg.JWTSecret, callSid, ac.OrgID, userIDForDial(ac))
+	ticket, err := dial.UserAgentTicket(s.cfg.JWTSecret, callSid, ac.OrgID, userIDForDial(ac), ac.UserID, ac.SessionVersion)
 	if err != nil {
 		// Do not leave a paid carrier call ringing when the browser cannot join.
 		if hangupErr := s.initiator.Hangup(r.Context(), callSid, campaignID); hangupErr != nil {
@@ -183,7 +183,7 @@ func (s *Server) agentTicket(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "browser call not found")
 		return
 	}
-	ticket, err := dial.AgentTicket(s.cfg.JWTSecret, callSID, pending.OrgID, pending.UserID)
+	ticket, err := dial.UserAgentTicket(s.cfg.JWTSecret, callSID, pending.OrgID, pending.UserID, ac.UserID, ac.SessionVersion)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "could not create browser call ticket")
 		return
@@ -205,6 +205,13 @@ func (s *Server) hangupBrowserCall(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "browser call not found")
 		return
 	}
+	// Connected Exotel Voicebot calls end when we close the carrier stream.
+	// Do this before optional REST call-control access can block the hangup.
+	if s.wsHandler != nil && s.wsHandler.CloseExotelBridge(callSID) {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ended"})
+		return
+	}
+
 	if s.initiator == nil {
 		writeError(w, http.StatusServiceUnavailable, "dial service unavailable")
 		return

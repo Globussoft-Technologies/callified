@@ -139,8 +139,15 @@ func (d *DB) SetOrgCreditMinutes(orgID int64, minutes int, reference, notes stri
 		return 0, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	balance, err := setOrgCreditMinutesTx(context.Background(), tx, orgID, minutes, reference, notes)
+	if err != nil {
+		return 0, err
+	}
+	return balance, tx.Commit()
+}
 
-	if _, err := tx.Exec(
+func setOrgCreditMinutesTx(ctx context.Context, tx *sql.Tx, orgID int64, minutes int, reference, notes string) (int64, error) {
+	if _, err := tx.ExecContext(ctx,
 		`INSERT IGNORE INTO org_credits (org_id, balance_paise, rate_per_min_paise) VALUES (?, 0, ?)`,
 		orgID, DefaultRatePerMinPaise); err != nil {
 		return 0, err
@@ -148,7 +155,7 @@ func (d *DB) SetOrgCreditMinutes(orgID int64, minutes int, reference, notes stri
 
 	var currentBalance int64
 	var ratePerMin int
-	if err := tx.QueryRow(
+	if err := tx.QueryRowContext(ctx,
 		`SELECT balance_paise, COALESCE(rate_per_min_paise, ?) FROM org_credits WHERE org_id=? FOR UPDATE`,
 		DefaultRatePerMinPaise, orgID,
 	).Scan(&currentBalance, &ratePerMin); err != nil {
@@ -160,13 +167,13 @@ func (d *DB) SetOrgCreditMinutes(orgID int64, minutes int, reference, notes stri
 
 	newBalance := int64(minutes) * int64(ratePerMin)
 	delta := newBalance - currentBalance
-	if _, err := tx.Exec(
+	if _, err := tx.ExecContext(ctx,
 		`UPDATE org_credits SET balance_paise = ? WHERE org_id=?`,
 		newBalance, orgID); err != nil {
 		return 0, err
 	}
 
-	if _, err := tx.Exec(`
+	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO credit_transactions
 		  (org_id, delta_paise, balance_after_paise, type, reference, rate_per_min_paise, notes)
 		VALUES (?, ?, ?, 'manual_adjust', ?, ?, ?)`,
@@ -174,9 +181,6 @@ func (d *DB) SetOrgCreditMinutes(orgID int64, minutes int, reference, notes stri
 		return 0, err
 	}
 
-	if err := tx.Commit(); err != nil {
-		return 0, err
-	}
 	return newBalance, nil
 }
 
@@ -191,6 +195,18 @@ func (d *DB) DeductCallCredits(orgID int64, callSid string, durationS float64) (
 	}
 	if durationS <= 0 || callSid == "" {
 		return 0, 0, nil
+	}
+
+	unlimited, err := d.HasUnlimitedManualCalls(context.Background(), orgID)
+	if err != nil {
+		return 0, 0, fmt.Errorf("check manual calling entitlement: %w", err)
+	}
+	if unlimited {
+		credit, err := d.GetOrgCredit(orgID)
+		if err != nil {
+			return 0, 0, err
+		}
+		return 0, credit.BalancePaise, nil
 	}
 
 	tx, err := d.pool.Begin()

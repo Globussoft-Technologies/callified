@@ -95,12 +95,21 @@ var ErrCallHours = fmt.Errorf("outside TRAI calling hours (9 AM – 9 PM)")
 // dial we can't bill the customer for.
 var ErrInsufficientCredits = fmt.Errorf("Credits exhausted")
 
+var ErrOrganizationSuspended = fmt.Errorf("organization suspended")
+
 // Initiate performs the full dial sequence for one lead.
 // Returns the carrier-issued call SID plus nil on successful dial initiation
 // (not call completion). The call_sid lets callers index the call for later
 // lookup — e.g., the manual-call REST endpoint returns it so external clients
 // can open /ws/monitor/{call_sid} before the media stream connects.
 func (i *Initiator) Initiate(ctx context.Context, data CallData) (string, error) {
+	suspended, err := i.db.IsOrganizationSuspended(ctx, data.OrgID)
+	if err != nil {
+		return "", fmt.Errorf("check organization status: %w", err)
+	}
+	if suspended {
+		return "", ErrOrganizationSuspended
+	}
 	// 1. DND check
 	isDND, err := i.db.IsDNDNumber(data.OrgID, data.LeadPhone)
 	if err != nil {
@@ -120,22 +129,20 @@ func (i *Initiator) Initiate(ctx context.Context, data CallData) (string, error)
 		return "", fmt.Errorf("%w: %s", ErrCallHours, status.Reason)
 	}
 
-	// 2.5 Credit balance gate. Real telephony calls cost money — we won't
-	// dial the provider for an org that can't pay for it. Web-sim is free
-	// (it doesn't go through this Initiator at all), so the gate only
-	// affects outbound Exotel/Twilio dials.
-	//
-	// OrgID==0 happens in a few legacy/test code paths; let those through
-	// so we don't break dev environments with no billing setup.
-	//
-	// Every real dial path uses the same minute balance gate, so calls stop
-	// once available minutes are exhausted.
-	if data.OrgID > 0 {
+	// Active manual subscriptions have unlimited browser-to-phone calls.
+	skipCredits := false
+	if data.IsBridge && data.OrgID > 0 {
+		var err error
+		skipCredits, err = i.db.HasUnlimitedManualCalls(ctx, data.OrgID)
+		if err != nil {
+			return "", fmt.Errorf("check manual calling entitlement: %w", err)
+		}
+	}
+	if data.OrgID > 0 && !skipCredits {
 		oc, ocErr := i.db.GetOrgCredit(data.OrgID)
 		if ocErr != nil {
 			return "", fmt.Errorf("check calling credits: %w", ocErr)
 		} else if !oc.CanStartCall() {
-			_ = i.db.UpdateLeadStatus(data.LeadID, "Insufficient Credits")
 			i.store.EmitCampaignEvent(ctx, data.CampaignID, data.LeadName, data.LeadPhone,
 				"failed", ErrInsufficientCredits.Error())
 			return "", ErrInsufficientCredits
@@ -155,6 +162,7 @@ func (i *Initiator) Initiate(ctx context.Context, data CallData) (string, error)
 		TTSLanguage:            data.TTSLanguage,
 		MaxCallDurationSeconds: data.MaxCallDurationSeconds,
 		IsBridge:               data.IsBridge,
+		SkipCredits:            skipCredits,
 		UserEmail:              data.UserEmail,
 		UserID:                 data.UserID,
 	}
@@ -312,7 +320,12 @@ func (i *Initiator) Initiate(ctx context.Context, data CallData) (string, error)
 		if provider == "tata" || provider == "smartflo" || provider == "tata_tele" {
 			i.store.ReleaseTataDial(ctx, pending)
 		}
-		_ = i.db.UpdateLeadStatus(data.LeadID, fmt.Sprintf("Call Failed (%s)", provider))
+		if provider != "plivo" {
+			if _, logErr := i.db.SaveCallLog(data.LeadID, data.CampaignID, data.OrgID, data.UserID, "", provider, data.LeadPhone, "failed"); logErr != nil {
+				i.log.Warn("dial: save failed attempt", zap.Error(logErr))
+			}
+		}
+		_ = i.db.IncrLeadDialAttempts(data.LeadID)
 		// Live-feed: surface the dial-time failure (bad params, provider
 		// rejected, etc.) on the campaign detail page.
 		i.store.EmitCampaignEvent(ctx, data.CampaignID, data.LeadName, data.LeadPhone, "failed", fmt.Sprintf("%s: %v", provider, err))
@@ -338,7 +351,7 @@ func (i *Initiator) Initiate(ctx context.Context, data CallData) (string, error)
 		}
 	}
 	_ = i.db.IncrLeadDialAttempts(data.LeadID)
-	_ = i.db.UpdateLeadStatus(data.LeadID, "Calling")
+	// Dial progress belongs to call_logs; preserve the lead's business status.
 
 	i.log.Info("call initiated",
 		zap.String("provider", provider),
@@ -413,9 +426,14 @@ func (i *Initiator) Hangup(ctx context.Context, callSid string, campaignID int64
 	var creds db.ExotelCreds
 	// 1. Per-call override from the Redis pending entry.
 	if pending, ok := i.store.GetPendingCall(ctx, callSid); ok && pending.ExotelAccountID > 0 {
-		if c, cerr := i.db.GetOrgOrUserExotelAccountCreds(pending.ExotelAccountID, pending.OrgID, 0); cerr == nil && c.IsSet() {
-			creds = c
+		c, err := i.db.GetOrgOrUserExotelAccountCreds(pending.ExotelAccountID, pending.OrgID, pending.UserID)
+		if err != nil {
+			return fmt.Errorf("lookup call provider account: %w", err)
 		}
+		if !c.IsSet() {
+			return fmt.Errorf("call provider account is unavailable")
+		}
+		creds = c
 	}
 	// 2. Campaign default.
 	if !creds.IsSet() && campaignID > 0 {

@@ -730,7 +730,11 @@ func (s *Server) acceptInvite(w http.ResponseWriter, r *http.Request) {
 	if fullName == "" {
 		fullName = inv.FullName
 	}
-	if _, err := s.db.CreateUserWithRole(inv.Email, hash, fullName, inv.Role, inv.OrgID); err != nil {
+	if err := s.db.AcceptTeamInvite(r.Context(), inv, hash, fullName); err != nil {
+		if errors.Is(err, db.ErrTeamInviteUnavailable) {
+			writeError(w, http.StatusGone, "This invite link is no longer available.")
+			return
+		}
 		errMsg := err.Error()
 		if strings.Contains(errMsg, "1062") || strings.Contains(errMsg, "Duplicate") {
 			writeError(w, http.StatusConflict, "A user with this email already exists.")
@@ -739,12 +743,6 @@ func (s *Server) acceptInvite(w http.ResponseWriter, r *http.Request) {
 		s.logger.Sugar().Errorw("acceptInvite: create user", "err", err)
 		writeError(w, http.StatusInternalServerError, "Could not create your account. Please try again.")
 		return
-	}
-	if err := s.db.MarkTeamInviteAccepted(inv.ID); err != nil {
-		// User was created — log but don't fail the request, the invite is
-		// "spent" effectively because GetUserByEmail will now refuse a second
-		// accept.
-		s.logger.Sugar().Warnw("acceptInvite: mark accepted", "err", err, "invite_id", inv.ID)
 	}
 	writeJSON(w, http.StatusOK, map[string]string{
 		"email":   inv.Email,

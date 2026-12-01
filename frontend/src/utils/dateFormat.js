@@ -66,3 +66,11 @@ export function formatTime(dateStr, timezone) {
 export function formatLastLogin(dateStr, timezone) {
   return dateStr ? formatDateTime(dateStr, timezone) : 'Not available';
 }
+
+// A datetime-local input expects browser-local clock time without an offset.
+export function formatDateTimeLocalInput(value) {
+  if (!value) return '';
+  const date = new Date(value);
+  if (!Number.isFinite(date.getTime())) return '';
+  return new Date(date.getTime() - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
+}

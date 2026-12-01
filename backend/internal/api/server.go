@@ -57,6 +57,7 @@ type Server struct {
 // doesn't have to import the recording package (which would re-import
 // internal/llm and create a cycle).
 type callAnalyzer interface {
+	TranscribeLocalRecording(ctx context.Context, recordingURL string) ([]llm.ChatMessage, error)
 	AnalyzeCall(ctx context.Context, history []llm.ChatMessage) (*recording.Analysis, error)
 	AnalyzeCallForCampaign(ctx context.Context, orgID, campaignID int64, history []llm.ChatMessage) (*recording.Analysis, error)
 }
@@ -196,6 +197,24 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/admin/subscriptions", superAdmin(s.listAdminSubscriptions))
 	mux.HandleFunc("POST /api/admin/subscriptions", superAdmin(s.createOrUpdateSubscription))
 	mux.HandleFunc("GET /api/admin/subscriptions/{email}", superAdmin(s.getSubscription))
+	mux.HandleFunc("POST /api/admin/subscriptions/{id}/reconcile", superAdmin(s.reconcileSuperAdminBilling))
+	mux.HandleFunc("GET /api/admin/organizations", superAdmin(s.listSuperAdminOrganizations))
+	mux.HandleFunc("POST /api/admin/organizations", superAdmin(s.saveSuperAdminOrganization))
+	mux.HandleFunc("GET /api/admin/organizations/{id}", superAdmin(s.superAdminOrgProfile))
+	mux.HandleFunc("PATCH /api/admin/organizations/{id}", superAdmin(s.saveSuperAdminOrganization))
+	mux.HandleFunc("GET /api/admin/audit-history", superAdmin(s.listSuperAdminAudit))
+	mux.HandleFunc("PUT /api/admin/organizations/{id}/retirement", superAdmin(s.setSuperAdminRetirement))
+	mux.HandleFunc("POST /api/admin/organizations/{id}/purge", superAdmin(s.purgeSuperAdminOrganization))
+	mux.HandleFunc("POST /api/admin/organizations/{id}/admins/invite", superAdmin(s.inviteSuperAdminTenantAdmin))
+	mux.HandleFunc("PATCH /api/admin/organizations/{id}/admins/{user_id}", superAdmin(s.manageSuperAdminTenantAdmin))
+	mux.HandleFunc("PUT /api/admin/organizations/{id}/suspension", superAdmin(s.setSuperAdminOrganizationSuspension))
+	mux.HandleFunc("GET /api/admin/organizations/{id}/deletion-preview", superAdmin(s.previewSuperAdminOrganizationDeletion))
+	mux.HandleFunc("POST /api/admin/organizations/{id}/admins/{user_id}/revoke-access", superAdmin(s.manageSuperAdminTenantAdmin))
+	mux.HandleFunc("POST /api/admin/organizations/{id}/admins/{user_id}/restore-access", superAdmin(s.manageSuperAdminTenantAdmin))
+	mux.HandleFunc("POST /api/admin/organizations/{id}/admins/{user_id}/revoke-sessions", superAdmin(s.manageSuperAdminTenantAdmin))
+	mux.HandleFunc("POST /api/admin/organizations/{id}/admins/{user_id}/transfer-billing", superAdmin(s.manageSuperAdminTenantAdmin))
+	mux.HandleFunc("POST /api/admin/organizations/{id}/admins/{user_id}/send-password-reset", superAdmin(s.manageSuperAdminTenantAdmin))
+	mux.HandleFunc("GET /api/admin/organizations/{id}/admins", superAdmin(s.listSuperAdminTenantAdmins))
 
 	// ── Feature Flags (Super Admin) ───────────────────────────────────────────
 	mux.HandleFunc("POST /api/admin/feature-flags", superAdmin(s.setUserFeatureFlag))
@@ -348,6 +367,8 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/transcripts/{id}/review", auth(s.getTranscriptReview))
 	mux.HandleFunc("POST /api/transcripts/{id}/conclusion", auth(s.postTranscriptConclusion))
 	mux.HandleFunc("GET /api/transcripts/{id}/disposition", auth(s.getTranscriptDisposition))
+	mux.HandleFunc("GET /api/transcripts/{id}/notes", auth(s.manualCallNotes))
+	mux.HandleFunc("PATCH /api/transcripts/{id}/notes", auth(s.manualCallNotes))
 	mux.HandleFunc("PATCH /api/transcripts/{id}/disposition", auth(s.patchTranscriptDisposition))
 
 	// ── DND ───────────────────────────────────────────────────────────────────

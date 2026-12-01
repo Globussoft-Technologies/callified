@@ -24,7 +24,8 @@ func (s *Server) receptionistTicket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	stream := "web_sim_inbound_" + hex.EncodeToString(nonce[:])
-	ticket, err := dial.ReceptionistTicket(s.cfg.JWTSecret, stream, orgID, getAuth(r).UserID)
+	ac := getAuth(r)
+	ticket, err := dial.UserReceptionistTicket(s.cfg.JWTSecret, stream, orgID, ac.UserID, ac.SessionVersion)
 	if err != nil {
 		writeError(w, 503, "simulator unavailable")
 		return

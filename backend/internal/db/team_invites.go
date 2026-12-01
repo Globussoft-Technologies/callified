@@ -1,24 +1,135 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"time"
 )
+
+var (
+	ErrAdminInviteConflict   = errors.New("email already has an account or another pending invitation")
+	ErrAdminInviteCooldown   = errors.New("please wait one minute before resending")
+	ErrTeamInviteUnavailable = errors.New("invitation is no longer available")
+)
+
+const teamInviteSchema = `CREATE TABLE IF NOT EXISTS team_invites (
+	id BIGINT AUTO_INCREMENT PRIMARY KEY,
+	token VARCHAR(255) NOT NULL UNIQUE,
+	org_id BIGINT NOT NULL,
+	email VARCHAR(255) NOT NULL,
+	full_name VARCHAR(255) DEFAULT NULL,
+	role VARCHAR(50) DEFAULT 'Member',
+	invited_by_user_id BIGINT DEFAULT NULL,
+	expires_at DATETIME NOT NULL,
+	accepted_at DATETIME DEFAULT NULL,
+	created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+	INDEX idx_team_invites_org_email (org_id,email),
+	INDEX idx_team_invites_expires (expires_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`
+
+func (d *DB) IssueSuperAdminTenantInvite(ctx context.Context, orgID, actorID int64, email, name, token string) (string, error) {
+	tx, err := d.pool.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelSerializable})
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback()
+	var org string
+	if err := lockSuperAdminOrg(ctx, tx, orgID, &org); err != nil {
+		return "", err
+	}
+	var unavailable, recent, conflict bool
+	err = tx.QueryRowContext(ctx, `SELECT
+		EXISTS(SELECT 1 FROM organization_suspensions WHERE org_id=?),
+		EXISTS(SELECT 1 FROM team_invites WHERE org_id=? AND email=? AND role='Admin'
+			AND accepted_at IS NULL AND created_at > DATE_SUB(NOW(),INTERVAL 1 MINUTE)),
+		EXISTS(SELECT 1 FROM users WHERE email=?) OR EXISTS(SELECT 1 FROM team_invites
+			WHERE email=? AND (org_id<>? OR role<>'Admin') AND accepted_at IS NULL AND expires_at>NOW())`,
+		orgID, orgID, email, email, email, orgID).Scan(&unavailable, &recent, &conflict)
+	if err != nil {
+		return "", err
+	}
+	if unavailable {
+		return "", ErrOrgState
+	}
+	if conflict {
+		return "", ErrAdminInviteConflict
+	}
+	if recent {
+		return "", ErrAdminInviteCooldown
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM team_invites WHERE org_id=? AND email=? AND role='Admin' AND accepted_at IS NULL`, orgID, email); err != nil {
+		return "", err
+	}
+	res, err := tx.ExecContext(ctx, `INSERT INTO team_invites (org_id,email,full_name,role,token,invited_by_user_id,expires_at)
+		VALUES (?,?,?,'Admin',?,?,DATE_ADD(NOW(),INTERVAL 48 HOUR))`, orgID, email, name, token, actorID)
+	if err != nil {
+		return "", err
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return "", err
+	}
+	if err := writeSuperAdminAudit(ctx, tx, actorID, orgID, fmt.Sprintf("admin.invite_issued:%d", id)); err != nil {
+		return "", err
+	}
+	return org, tx.Commit()
+}
+
+// AcceptTeamInvite locks the tenant before claiming the invitation and creating the user.
+func (d *DB) AcceptTeamInvite(ctx context.Context, inv *TeamInvite, hash, name string) error {
+	tx, err := d.pool.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var org string
+	if err := lockSuperAdminOrg(ctx, tx, inv.OrgID, &org); err != nil {
+		if errors.Is(err, ErrOrgNotFound) {
+			return ErrTeamInviteUnavailable
+		}
+		return err
+	}
+	var suspended bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM organization_suspensions WHERE org_id=?)`, inv.OrgID).Scan(&suspended); err != nil {
+		return err
+	}
+	if suspended {
+		return ErrTeamInviteUnavailable
+	}
+	res, err := tx.ExecContext(ctx, `UPDATE team_invites SET accepted_at=NOW()
+		WHERE id=? AND org_id=? AND BINARY token=? AND accepted_at IS NULL AND expires_at>NOW()`, inv.ID, inv.OrgID, inv.Token)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return ErrTeamInviteUnavailable
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO users (email,password_hash,full_name,role,org_id) VALUES (?,?,?,?,?)`,
+		inv.Email, hash, name, inv.Role, inv.OrgID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
 
 // TeamInvite mirrors a row from team_invites — used for the email-link invite
 // flow that replaced the older "inviter sets the password directly" UX.
 type TeamInvite struct {
-	ID               int64
-	Token            string
-	OrgID            int64
-	Email            string
-	FullName         string
-	Role             string
-	InvitedByUserID  sql.NullInt64
-	ExpiresAt        time.Time
-	AcceptedAt       sql.NullTime
-	CreatedAt        time.Time
+	ID              int64
+	Token           string
+	OrgID           int64
+	Email           string
+	FullName        string
+	Role            string
+	InvitedByUserID sql.NullInt64
+	ExpiresAt       time.Time
+	AcceptedAt      sql.NullTime
+	CreatedAt       time.Time
 }
 
 // CreateTeamInvite inserts a fresh invite row. Caller generates the token
@@ -42,8 +153,8 @@ func (d *DB) GetValidTeamInvite(token string) (*TeamInvite, error) {
 		`SELECT id, token, org_id, email, full_name, role, invited_by_user_id,
 		        expires_at, accepted_at, created_at
 		 FROM team_invites
-		 WHERE token=? AND accepted_at IS NULL AND expires_at > NOW()
-		 LIMIT 1`, token)
+		 WHERE token=? AND BINARY token=? AND accepted_at IS NULL AND expires_at > NOW()
+		 LIMIT 1`, token, token)
 	var t TeamInvite
 	err := row.Scan(&t.ID, &t.Token, &t.OrgID, &t.Email, &t.FullName, &t.Role,
 		&t.InvitedByUserID, &t.ExpiresAt, &t.AcceptedAt, &t.CreatedAt)
@@ -78,13 +189,13 @@ func (d *DB) HasPendingInviteForEmail(orgID int64, email string) (bool, error) {
 // PendingInvite is the redacted shape returned to the team list — drops the
 // token (only the invitee should ever see that) but exposes who's pending.
 type PendingInvite struct {
-	ID         int64     `json:"id"`
-	Email      string    `json:"email"`
-	FullName   string    `json:"full_name"`
-	Role       string    `json:"role"`
-	InvitedBy  string    `json:"invited_by"`
-	ExpiresAt  time.Time `json:"expires_at"`
-	CreatedAt  time.Time `json:"created_at"`
+	ID        int64     `json:"id"`
+	Email     string    `json:"email"`
+	FullName  string    `json:"full_name"`
+	Role      string    `json:"role"`
+	InvitedBy string    `json:"invited_by"`
+	ExpiresAt time.Time `json:"expires_at"`
+	CreatedAt time.Time `json:"created_at"`
 }
 
 // ListPendingInvites returns the unaccepted, unexpired invites for an org —
@@ -123,7 +234,7 @@ func (d *DB) GetTeamInviteToken(id, orgID int64) (string, error) {
 	var token string
 	err := d.pool.QueryRow(
 		`SELECT token FROM team_invites
-		 WHERE id=? AND org_id=? AND accepted_at IS NULL AND expires_at > NOW()
+		 WHERE id=? AND org_id=? AND role<>'Admin' AND accepted_at IS NULL AND expires_at > NOW()
 		 LIMIT 1`, id, orgID).Scan(&token)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil

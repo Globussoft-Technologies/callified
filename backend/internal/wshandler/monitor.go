@@ -16,18 +16,20 @@ import (
 
 type monitorTicketClaims struct {
 	jwt.RegisteredClaims
-	OrgID int64  `json:"org_id"`
-	Kind  string `json:"kind"`
+	OrgID          int64  `json:"org_id"`
+	Kind           string `json:"kind"`
+	UserID         int64  `json:"user_id"`
+	SessionVersion int64  `json:"session_version"`
 }
 
-func (h *Handler) validateMonitorTicket(r *http.Request) (int64, bool) {
+func (h *Handler) validateMonitorTicket(r *http.Request) *monitorTicketClaims {
 	// Unit tests construct a minimal handler without authentication config.
 	if h.cfg == nil || h.cfg.JWTSecret == "" {
-		return 0, true
+		return &monitorTicketClaims{}
 	}
 	ticket := r.URL.Query().Get("ticket")
 	if ticket == "" {
-		return 0, false
+		return nil
 	}
 	claims := &monitorTicketClaims{}
 	_, err := jwt.ParseWithClaims(ticket, claims, func(tok *jwt.Token) (any, error) {
@@ -36,7 +38,18 @@ func (h *Handler) validateMonitorTicket(r *http.Request) (int64, bool) {
 		}
 		return []byte(h.cfg.JWTSecret), nil
 	})
-	return claims.OrgID, err == nil && claims.Kind == "monitor" && claims.OrgID > 0
+	if err != nil || claims.Kind != "monitor" || claims.OrgID <= 0 {
+		return nil
+	}
+	if h.db != nil {
+		u, err := h.db.GetUserByEmail(claims.Subject)
+		if err != nil || u == nil || !u.IsActive || u.OrgID != claims.OrgID || u.SessionVersion != claims.SessionVersion ||
+			(claims.UserID != 0 && claims.UserID != u.ID) {
+			return nil
+		}
+		claims.UserID = u.ID
+	}
+	return claims
 }
 
 // maxMonitorKeyLen caps stream_sid / call_sid length. Real Twilio/Exotel SIDs
@@ -177,9 +190,13 @@ func (h *Handler) ServeMonitor(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, msg, http.StatusBadRequest)
 		return
 	}
-	orgID, authorized := h.validateMonitorTicket(r)
-	if !authorized {
+	claims := h.validateMonitorTicket(r)
+	if claims == nil {
 		http.Error(w, "invalid or expired monitor ticket", http.StatusUnauthorized)
+		return
+	}
+	orgID := claims.OrgID
+	if !h.allowOrganizationSocket(w, r, orgID) {
 		return
 	}
 
@@ -189,6 +206,9 @@ func (h *Handler) ServeMonitor(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer conn.Close()
+	if claims.UserID > 0 {
+		defer h.watchUserSocket(r.Context(), conn, orgID, claims.UserID, claims.SessionVersion)()
+	}
 
 	// Try an immediate lookup first; if the caller is monitoring by call_sid
 	// on an outbound dial we may need to wait for the media stream to open.
