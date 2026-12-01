@@ -10,16 +10,17 @@ import (
 
 // User mirrors the users table row.
 type User struct {
-	ID           int64  `json:"id"`
-	OrgID        int64  `json:"org_id"`
-	Email        string `json:"email"`
-	PasswordHash string `json:"-"`
-	FullName     string `json:"full_name"`
-	Role         string `json:"role"`
-	ManagerID    *int64 `json:"manager_id,omitempty"`
-	IsActive     bool   `json:"is_active"`
-	CreatedAt    string `json:"created_at,omitempty"`
-	LastLoginAt  string `json:"last_login_at,omitempty"`
+	ID             int64  `json:"id"`
+	OrgID          int64  `json:"org_id"`
+	Email          string `json:"email"`
+	PasswordHash   string `json:"-"`
+	FullName       string `json:"full_name"`
+	Role           string `json:"role"`
+	ManagerID      *int64 `json:"manager_id,omitempty"`
+	IsActive       bool   `json:"is_active"`
+	CreatedAt      string `json:"created_at,omitempty"`
+	LastLoginAt    string `json:"last_login_at,omitempty"`
+	SessionVersion int64  `json:"-"`
 }
 
 // GetUserByEmail fetches a user by email. Returns nil, nil when not found.
@@ -27,11 +28,12 @@ func (d *DB) GetUserByEmail(email string) (*User, error) {
 	row := d.pool.QueryRow(
 		`SELECT id, COALESCE(org_id,0), email, password_hash, COALESCE(full_name,''), COALESCE(role,'Admin'),
 		        manager_id, COALESCE(is_active,1),
-		        COALESCE(DATE_FORMAT(last_login_at, '%Y-%m-%dT%H:%i:%sZ'), '')
+		        COALESCE(DATE_FORMAT(last_login_at, '%Y-%m-%dT%H:%i:%sZ'), ''),
+		        COALESCE((SELECT version FROM user_session_versions WHERE user_id=users.id),0)
 		 FROM users WHERE email = ?`, email)
 	u := &User{}
 	var managerID sql.NullInt64
-	err := row.Scan(&u.ID, &u.OrgID, &u.Email, &u.PasswordHash, &u.FullName, &u.Role, &managerID, &u.IsActive, &u.LastLoginAt)
+	err := row.Scan(&u.ID, &u.OrgID, &u.Email, &u.PasswordHash, &u.FullName, &u.Role, &managerID, &u.IsActive, &u.LastLoginAt, &u.SessionVersion)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}

@@ -1,9 +1,8 @@
 package api
 
 import (
-	"crypto/rand"
-	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -162,7 +161,7 @@ func (s *Server) signup(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	token, err := s.mintToken(req.Email, orgID, role)
+	token, err := s.mintToken(db.User{ID: userID, Email: req.Email, OrgID: orgID, Role: role})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal error")
 		return
@@ -248,6 +247,9 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "account disabled")
 		return
 	}
+	if !s.allowOrganizationRequest(w, r, user.OrgID) {
+		return
+	}
 
 	// Block login for non-super-admins if subscription is missing/expired/inactive.
 	if !s.isSuperAdmin(user.Email) {
@@ -269,7 +271,7 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	token, err := s.mintToken(user.Email, user.OrgID, user.Role)
+	token, err := s.mintToken(*user)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal error")
 		return
@@ -311,7 +313,7 @@ func (s *Server) sessionFromToken(w http.ResponseWriter, r *http.Request) {
 		}
 		return []byte(s.cfg.JWTSecret), nil
 	})
-	if err != nil || claims.Kind == "sse" {
+	if err != nil || claims.Kind != "" {
 		writeError(w, http.StatusUnauthorized, "invalid or expired token")
 		return
 	}
@@ -321,8 +323,11 @@ func (s *Server) sessionFromToken(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal error")
 		return
 	}
-	if user == nil || !user.IsActive {
+	if !claims.matchesUser(user) {
 		writeError(w, http.StatusUnauthorized, "account disabled")
+		return
+	}
+	if !s.allowOrganizationRequest(w, r, user.OrgID) {
 		return
 	}
 	firstLogin := user.LastLoginAt == ""
@@ -401,14 +406,16 @@ const tokenTTL = 30 * 24 * time.Hour  // 30 days — matches Python ACCESS_TOKEN
 const sseTicketTTL = 60 * time.Second // short window — minted just before EventSource connect
 const monitorTicketTTL = 60 * time.Second
 
-func (s *Server) mintToken(email string, orgID int64, role string) (string, error) {
+func (s *Server) mintToken(user db.User) (string, error) {
 	claims := &jwtClaims{
 		RegisteredClaims: jwt.RegisteredClaims{
-			Subject:   email,
+			Subject:   user.Email,
 			ExpiresAt: jwt.NewNumericDate(time.Now().Add(tokenTTL)),
 		},
-		OrgID: orgID,
-		Role:  role,
+		OrgID:          user.OrgID,
+		Role:           user.Role,
+		UserID:         user.ID,
+		SessionVersion: user.SessionVersion,
 	}
 	return jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString([]byte(s.cfg.JWTSecret))
 }
@@ -416,15 +423,17 @@ func (s *Server) mintToken(email string, orgID int64, role string) (string, erro
 // mintSSETicket signs a 60-second-TTL JWT carrying kind="sse". Used to
 // authenticate EventSource connections without putting the long-lived auth
 // JWT in the URL. (issue #80)
-func (s *Server) mintSSETicket(email string, orgID int64, role string) (string, error) {
+func (s *Server) mintSSETicket(ac AuthClaims) (string, error) {
 	claims := &jwtClaims{
 		RegisteredClaims: jwt.RegisteredClaims{
-			Subject:   email,
+			Subject:   ac.Email,
 			ExpiresAt: jwt.NewNumericDate(time.Now().Add(sseTicketTTL)),
 		},
-		OrgID: orgID,
-		Role:  role,
-		Kind:  "sse",
+		OrgID:          ac.OrgID,
+		Role:           ac.Role,
+		UserID:         ac.UserID,
+		SessionVersion: ac.SessionVersion,
+		Kind:           "sse",
 	}
 	return jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString([]byte(s.cfg.JWTSecret))
 }
@@ -443,7 +452,7 @@ func (s *Server) mintSSETicket(email string, orgID int64, role string) (string, 
 // @Router      /api/sse/ticket [get]
 func (s *Server) sseTicket(w http.ResponseWriter, r *http.Request) {
 	ac := getAuth(r)
-	tok, err := s.mintSSETicket(ac.Email, ac.OrgID, ac.Role)
+	tok, err := s.mintSSETicket(ac)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "could not mint ticket")
 		return
@@ -462,9 +471,11 @@ func (s *Server) monitorTicket(w http.ResponseWriter, r *http.Request) {
 			Subject:   ac.Email,
 			ExpiresAt: jwt.NewNumericDate(time.Now().Add(monitorTicketTTL)),
 		},
-		OrgID: ac.OrgID,
-		Role:  ac.Role,
-		Kind:  "monitor",
+		OrgID:          ac.OrgID,
+		Role:           ac.Role,
+		Kind:           "monitor",
+		UserID:         ac.UserID,
+		SessionVersion: ac.SessionVersion,
 	}
 	tok, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString([]byte(s.cfg.JWTSecret))
 	if err != nil {
@@ -495,59 +506,25 @@ func (s *Server) forgotPassword(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Email string `json:"email"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Email == "" {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2048)).Decode(&req); err != nil || strings.TrimSpace(req.Email) == "" {
 		writeError(w, http.StatusBadRequest, "email required")
 		return
 	}
 
 	const genericMsg = "If an account with that email exists, a reset link has been sent."
 
-	user, err := s.db.GetUserByEmail(req.Email)
+	user, err := s.db.GetUserByEmail(strings.TrimSpace(req.Email))
 	if err != nil {
 		s.logger.Sugar().Errorw("forgotPassword: lookup", "err", err)
 		writeError(w, http.StatusInternalServerError, "internal error")
 		return
 	}
-	if user == nil {
-		s.logger.Sugar().Infow("[AUTH] password reset for unknown email", "email", req.Email)
-		writeJSON(w, http.StatusOK, map[string]string{"message": genericMsg})
-		return
-	}
-
-	// 32 random bytes → ~43 url-safe base64 chars (no padding).
-	rb := make([]byte, 32)
-	if _, err := rand.Read(rb); err != nil {
-		s.logger.Sugar().Errorw("forgotPassword: random", "err", err)
-		writeError(w, http.StatusInternalServerError, "internal error")
-		return
-	}
-	token := base64.RawURLEncoding.EncodeToString(rb)
-	expiresAt := time.Now().Add(time.Hour)
-
-	if _, err := s.db.CreateResetToken(user.ID, token, expiresAt); err != nil {
-		s.logger.Sugar().Errorw("forgotPassword: create token", "err", err)
-		writeError(w, http.StatusInternalServerError, "internal error")
-		return
-	}
-
-	if s.emailSvc != nil {
-		resetLink := fmt.Sprintf("%s/reset-password?token=%s", s.cfg.AppURL, token)
-		html := fmt.Sprintf(`<h2 style="color:#a5b4fc;margin-top:0;">Reset Your Password</h2>
-<p>We received a request to reset your password. Click the button below to set a new password.</p>
-<p>
-  <a href="%s" style="display:inline-block;background:#6366f1;color:#f8fafc;padding:12px 28px;border-radius:6px;text-decoration:none;font-weight:bold;">Reset Password</a>
-</p>
-<p style="color:#94a3b8;margin-top:24px;font-size:13px;">
-  This link expires in 1 hour. If you didn't request this, you can safely ignore this email.
-</p>`, resetLink)
-		if err := s.emailSvc.Send(user.Email, "Reset Your Password - Callified AI", html); err != nil {
-			s.logger.Sugar().Warnw("forgotPassword: email send failed", "err", err, "email", req.Email)
+	if user != nil && user.IsActive {
+		if err := s.sendPasswordReset(r.Context(), user.ID, nil); err != nil &&
+			!errors.Is(err, db.ErrResetUnavailable) && !errors.Is(err, db.ErrResetCooldown) {
+			s.logger.Sugar().Warnw("forgotPassword: could not send reset link", "user_id", user.ID, "err", err)
 		}
-	} else {
-		s.logger.Sugar().Warnw("forgotPassword: email service unavailable — token created but not delivered",
-			"email", req.Email)
 	}
-	s.logger.Sugar().Infow("[AUTH] password reset link sent", "email", req.Email)
 	writeJSON(w, http.StatusOK, map[string]string{"message": genericMsg})
 }
 
@@ -570,7 +547,7 @@ func (s *Server) resetPassword(w http.ResponseWriter, r *http.Request) {
 		Token       string `json:"token"`
 		NewPassword string `json:"new_password"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Token == "" {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2048)).Decode(&req); err != nil || req.Token == "" {
 		writeError(w, http.StatusBadRequest, "token and new_password required")
 		return
 	}
@@ -578,29 +555,19 @@ func (s *Server) resetPassword(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, msg)
 		return
 	}
-	tokenRow, err := s.db.GetValidResetToken(req.Token)
-	if err != nil {
-		s.logger.Sugar().Errorw("resetPassword: lookup", "err", err)
-		writeError(w, http.StatusInternalServerError, "internal error")
-		return
-	}
-	if tokenRow == nil {
+	if !validResetTokenFormat(req.Token) {
 		writeError(w, http.StatusBadRequest, "Invalid or expired reset token")
 		return
 	}
-	hash, err := db.HashPassword(req.NewPassword)
-	if err != nil {
-		s.logger.Sugar().Errorw("resetPassword: hash", "err", err)
+	if err := s.db.RedeemResetToken(r.Context(), req.Token, req.NewPassword); err != nil {
+		if errors.Is(err, db.ErrInvalidReset) {
+			writeError(w, http.StatusBadRequest, "Invalid or expired reset token")
+			return
+		}
+		s.logger.Sugar().Errorw("resetPassword: redeem", "err", err)
 		writeError(w, http.StatusInternalServerError, "internal error")
 		return
 	}
-	if err := s.db.UpdateUserPassword(tokenRow.UserID, hash); err != nil {
-		s.logger.Sugar().Errorw("resetPassword: update", "err", err)
-		writeError(w, http.StatusInternalServerError, "internal error")
-		return
-	}
-	_ = s.db.MarkResetTokenUsed(tokenRow.ID)
-	s.logger.Sugar().Infow("[AUTH] password reset completed", "user_id", tokenRow.UserID)
 	writeJSON(w, http.StatusOK, map[string]string{
 		"message": "Password has been reset successfully. You can now log in.",
 	})

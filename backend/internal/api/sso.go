@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/x509"
@@ -151,6 +152,9 @@ func (s *Server) ssoJWT(w http.ResponseWriter, r *http.Request) {
 			s.ssoFail(w, r, next, "org_required_for_jit_create", http.StatusForbidden)
 			return
 		}
+		if !s.allowOrganizationRequest(w, r, resolvedOrg) {
+			return
+		}
 		uid, err := s.db.CreateUser(email, "", strings.TrimSpace(claims.Name), claimRole, resolvedOrg)
 		if err != nil {
 			s.logger.Sugar().Errorw("ssoJWT: CreateUser failed", "err", err, "email", email)
@@ -167,6 +171,9 @@ func (s *Server) ssoJWT(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else {
+		if !s.allowOrganizationRequest(w, r, user.OrgID) {
+			return
+		}
 		// Existing user: re-sync role from the JWT each login. Never move an
 		// existing user to a different org via SSO — a misissued JWT with the
 		// wrong org_id would otherwise expose another tenant's campaigns/leads.
@@ -185,7 +192,7 @@ func (s *Server) ssoJWT(w http.ResponseWriter, r *http.Request) {
 
 	// 4. Mint our own JWT (same shape the regular login mints — role
 	//    embedded so requireRole middleware works without a DB roundtrip).
-	out, err := s.mintToken(user.Email, user.OrgID, user.Role)
+	out, err := s.mintToken(*user)
 	if err != nil {
 		s.logger.Sugar().Errorw("ssoJWT: mintToken failed", "err", err)
 		writeError(w, http.StatusInternalServerError, "internal error")
@@ -263,7 +270,7 @@ func (s *Server) ssoAPIKey(w http.ResponseWriter, r *http.Request) {
 		s.ssoFail(w, r, next, "missing_api_key", http.StatusBadRequest)
 		return
 	}
-	token, err := s.mintTokenFromAPIKey(raw)
+	token, err := s.mintTokenFromAPIKey(r.Context(), raw)
 	if err != nil {
 		s.logger.Sugar().Infow("ssoAPIKey: rejected", "err", err)
 		s.ssoFail(w, r, next, "invalid_api_key", http.StatusUnauthorized)
@@ -280,7 +287,7 @@ func (s *Server) apiKeyToken(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "api_key required")
 		return
 	}
-	token, err := s.mintTokenFromAPIKey(raw)
+	token, err := s.mintTokenFromAPIKey(r.Context(), raw)
 	if err != nil {
 		writeError(w, http.StatusUnauthorized, "invalid or revoked api key")
 		return
@@ -288,7 +295,7 @@ func (s *Server) apiKeyToken(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"token": token})
 }
 
-func (s *Server) mintTokenFromAPIKey(rawKey string) (string, error) {
+func (s *Server) mintTokenFromAPIKey(ctx context.Context, rawKey string) (string, error) {
 	sum := sha256.Sum256([]byte(rawKey))
 	hashed := hex.EncodeToString(sum[:])
 
@@ -302,21 +309,30 @@ func (s *Server) mintTokenFromAPIKey(rawKey string) (string, error) {
 	if !k.IsActive {
 		return "", errors.New("key revoked")
 	}
+	suspended, err := s.db.IsOrganizationSuspended(ctx, k.OrgID)
+	if err != nil || suspended {
+		return "", errors.New("organization unavailable")
+	}
 
 	members, err := s.db.GetTeamMembers(k.OrgID)
 	if err != nil || len(members) == 0 {
 		return "", fmt.Errorf("no users for org %d", k.OrgID)
 	}
-	user := members[0]
 	for _, m := range members {
-		if m.Role == "Admin" {
-			user = m
-			break
+		if m.Role != "Admin" || !m.IsActive {
+			continue
 		}
+		user, err := s.db.GetUserByEmail(m.Email)
+		if err != nil {
+			return "", err
+		}
+		if user == nil || user.ID != m.ID || user.OrgID != k.OrgID || !user.IsActive || user.Role != "Admin" {
+			continue
+		}
+		go s.db.TouchAPIKey(k.ID)
+		return s.mintToken(*user)
 	}
-
-	go s.db.TouchAPIKey(k.ID)
-	return s.mintToken(user.Email, user.OrgID, user.Role)
+	return "", errors.New("no active organization admin")
 }
 
 func (s *Server) normalizeRole(raw string) string {

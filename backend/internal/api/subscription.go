@@ -2,7 +2,9 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -20,13 +22,19 @@ type AdminSubscriptionRequest struct {
 
 // AdminSubscriptionResponse is the payload returned for a subscription.
 type AdminSubscriptionResponse struct {
-	AdminEmail       string    `json:"admin_email"`
-	ExpiresAt        time.Time `json:"expires_at"`
-	Plan             string    `json:"plan"`
-	IsActive         bool      `json:"is_active"`
-	Status           string    `json:"status"`
-	MinutesAvailable int       `json:"minutes_available"`
-	LastLoginAt      string    `json:"last_login_at,omitempty"`
+	ID                  int64     `json:"id,omitempty"`
+	AdminEmail          string    `json:"admin_email"`
+	ExpiresAt           time.Time `json:"expires_at"`
+	Plan                string    `json:"plan"`
+	IsActive            bool      `json:"is_active"`
+	Status              string    `json:"status"`
+	MinutesAvailable    int       `json:"minutes_available"`
+	LastLoginAt         string    `json:"last_login_at,omitempty"`
+	OrgID               int64     `json:"org_id,omitempty"`
+	AdminUserID         int64     `json:"admin_user_id,omitempty"`
+	OwnerLinked         bool      `json:"owner_linked"`
+	OwnerEmail          string    `json:"owner_email,omitempty"`
+	BillingContactEmail string    `json:"billing_contact_email,omitempty"`
 }
 
 // isSuperAdmin checks whether the given email is the configured super-admin
@@ -69,13 +77,38 @@ func (s *Server) requireSuperAdmin(next http.HandlerFunc) http.HandlerFunc {
 // @Failure     500   {object}  ErrorResponse
 // @Router      /api/admin/subscriptions [get]
 func (s *Server) listAdminSubscriptions(w http.ResponseWriter, r *http.Request) {
-	subs, err := s.db.ListAdminSubscriptions()
+	w.Header().Set("Cache-Control", "no-store")
+	q := r.URL.Query()
+	search := strings.TrimSpace(q.Get("search"))
+	page, limit := 1, 0
+	if q.Has("page") {
+		var err error
+		page, err = strconv.Atoi(q.Get("page"))
+		if err != nil || page < 1 || page > 10000 {
+			writeError(w, http.StatusBadRequest, "invalid page")
+			return
+		}
+		limit = 25
+	}
+	if len(search) > 200 {
+		writeError(w, http.StatusBadRequest, "search is too long")
+		return
+	}
+	fetchLimit := limit
+	if limit > 0 {
+		fetchLimit++
+	}
+	subs, err := s.db.ListAdminSubscriptions(search, fetchLimit, (page-1)*limit)
 	if err != nil {
 		s.logger.Sugar().Errorw("listAdminSubscriptions failed", "err", err)
 		writeError(w, http.StatusInternalServerError, "failed to list subscriptions")
 		return
 	}
 
+	hasNext := limit > 0 && len(subs) > limit
+	if hasNext {
+		subs = subs[:limit]
+	}
 	now := time.Now().UTC()
 	resp := make([]AdminSubscriptionResponse, 0, len(subs))
 	for _, sub := range subs {
@@ -85,16 +118,28 @@ func (s *Server) listAdminSubscriptions(w http.ResponseWriter, r *http.Request) 
 		} else if sub.ExpiresAt.Before(now) || sub.ExpiresAt.Equal(now) {
 			statusText = "expired"
 		}
-		minutesAvailable, lastLoginAt := s.adminAccountActivity(sub.AdminEmail)
+		if sub.OrgID == 0 {
+			statusText = "unlinked"
+		}
 		resp = append(resp, AdminSubscriptionResponse{
-			AdminEmail:       sub.AdminEmail,
-			ExpiresAt:        sub.ExpiresAt,
-			Plan:             sub.Plan,
-			IsActive:         sub.IsActive,
-			Status:           statusText,
-			MinutesAvailable: minutesAvailable,
-			LastLoginAt:      lastLoginAt,
+			AdminEmail:          sub.AdminEmail,
+			ExpiresAt:           sub.ExpiresAt,
+			Plan:                sub.Plan,
+			IsActive:            sub.IsActive,
+			Status:              statusText,
+			MinutesAvailable:    sub.Minutes,
+			LastLoginAt:         sub.LastLoginAt,
+			OrgID:               sub.OrgID,
+			AdminUserID:         sub.AdminUserID,
+			OwnerLinked:         sub.OwnerLinked,
+			ID:                  sub.ID,
+			OwnerEmail:          sub.OwnerEmail,
+			BillingContactEmail: sub.BillingContactEmail,
 		})
+	}
+	if limit > 0 {
+		writeJSON(w, http.StatusOK, map[string]any{"subscriptions": resp, "has_next": hasNext && page < 10000})
+		return
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -124,74 +169,52 @@ func (s *Server) createOrUpdateSubscription(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusBadRequest, "expires_at is required")
 		return
 	}
-	if req.Plan == "" {
-		req.Plan = "standard"
-	}
 	req.Plan = strings.ToLower(strings.TrimSpace(req.Plan))
 
 	var adminOrgID int64
+	adminUser, err := s.db.GetUserByEmail(req.AdminEmail)
+	if err != nil {
+		s.logger.Sugar().Errorw("subscription admin lookup failed", "err", err)
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	if adminUser != nil {
+		adminOrgID = adminUser.OrgID
+	}
 	if req.Minutes != nil {
-		if *req.Minutes < 0 {
-			writeError(w, http.StatusBadRequest, "minutes must be zero or greater")
-			return
-		}
-		adminUser, err := s.db.GetUserByEmail(req.AdminEmail)
-		if err != nil {
-			s.logger.Sugar().Errorw("createOrUpdateSubscription: GetUserByEmail failed", "err", err, "email", req.AdminEmail)
-			writeError(w, http.StatusInternalServerError, "internal error")
+		if *req.Minutes < 0 || *req.Minutes > 1_000_000 {
+			writeError(w, http.StatusBadRequest, "minutes must be between 0 and 1000000")
 			return
 		}
 		if adminUser == nil || adminUser.OrgID <= 0 || adminUser.Role != db.RoleAdmin {
 			writeError(w, http.StatusBadRequest, "admin user not found for minutes update")
 			return
 		}
-		adminOrgID = adminUser.OrgID
 	}
 
-	if err := s.db.CreateOrUpdateAdminSubscription(req.AdminEmail, req.ExpiresAt.UTC(), req.Plan, req.IsActive); err != nil {
+	savedPlan, err := s.db.SaveAuditedAdminSubscription(r.Context(), getAuth(r).UserID, adminOrgID, req.AdminEmail, req.ExpiresAt.UTC(), req.Plan, req.IsActive, req.Minutes)
+	if err != nil {
+		if errors.Is(err, db.ErrBillingOwnershipConflict) {
+			writeError(w, http.StatusConflict, err.Error())
+			return
+		}
 		s.logger.Sugar().Errorw("createOrUpdateSubscription failed", "err", err, "email", req.AdminEmail)
 		writeError(w, http.StatusInternalServerError, "failed to save subscription")
 		return
 	}
 
-	if req.Minutes != nil {
-		if _, err := s.db.SetOrgCreditMinutes(adminOrgID, *req.Minutes, "superadmin-subscription", "Superadmin minutes update"); err != nil {
-			s.logger.Sugar().Errorw("createOrUpdateSubscription: SetOrgCreditMinutes failed", "err", err, "email", req.AdminEmail, "org_id", adminOrgID)
-			writeError(w, http.StatusInternalServerError, "failed to save minutes")
-			return
-		}
-	}
-
-	// Sync the AI-features flag with the chosen plan:
-	//   manual  -> hide AI features (manual calls only)
-	//   standard -> show AI features
-	if err := s.db.SetUserFeatureFlag(req.AdminEmail, req.Plan == "manual"); err != nil {
-		s.logger.Sugar().Errorw("setUserFeatureFlag after subscription save failed", "err", err, "email", req.AdminEmail)
-		writeError(w, http.StatusInternalServerError, "failed to sync feature flag")
-		return
-	}
-
-	status, err := s.db.ValidateAdminSubscription(req.AdminEmail)
-	if err != nil {
-		s.logger.Sugar().Errorw("ValidateAdminSubscription after save failed", "err", err, "email", req.AdminEmail)
-		writeError(w, http.StatusInternalServerError, "internal error")
-		return
-	}
-
 	statusText := "active"
-	if !status.Active {
-		if status.Expired {
-			statusText = "expired"
-		} else {
-			statusText = "inactive"
-		}
+	if !req.ExpiresAt.After(time.Now()) {
+		statusText = "expired"
+	} else if !req.IsActive {
+		statusText = "inactive"
 	}
 
 	minutesAvailable, lastLoginAt := s.adminAccountActivity(req.AdminEmail)
 	writeJSON(w, http.StatusOK, AdminSubscriptionResponse{
 		AdminEmail:       req.AdminEmail,
 		ExpiresAt:        req.ExpiresAt.UTC(),
-		Plan:             req.Plan,
+		Plan:             savedPlan,
 		IsActive:         req.IsActive,
 		Status:           statusText,
 		MinutesAvailable: minutesAvailable,
@@ -234,15 +257,29 @@ func (s *Server) getAdminSubscription(w http.ResponseWriter, r *http.Request) {
 		statusText = "expired"
 	}
 
-	minutesAvailable, lastLoginAt := s.adminAccountActivity(sub.AdminEmail)
+	accountEmail := sub.OwnerEmail
+	if accountEmail == "" && !sub.OwnerLinked {
+		accountEmail = sub.AdminEmail
+	}
+	var minutesAvailable int
+	var lastLoginAt string
+	if accountEmail != "" {
+		minutesAvailable, lastLoginAt = s.adminAccountActivity(accountEmail)
+	}
 	writeJSON(w, http.StatusOK, AdminSubscriptionResponse{
-		AdminEmail:       sub.AdminEmail,
-		ExpiresAt:        sub.ExpiresAt,
-		Plan:             sub.Plan,
-		IsActive:         sub.IsActive,
-		Status:           statusText,
-		MinutesAvailable: minutesAvailable,
-		LastLoginAt:      lastLoginAt,
+		ID:                  sub.ID,
+		AdminEmail:          sub.AdminEmail,
+		ExpiresAt:           sub.ExpiresAt,
+		Plan:                sub.Plan,
+		IsActive:            sub.IsActive,
+		Status:              statusText,
+		MinutesAvailable:    minutesAvailable,
+		LastLoginAt:         lastLoginAt,
+		OrgID:               sub.OrgID,
+		AdminUserID:         sub.AdminUserID,
+		OwnerLinked:         sub.OwnerLinked,
+		OwnerEmail:          sub.OwnerEmail,
+		BillingContactEmail: sub.BillingContactEmail,
 	})
 }
 

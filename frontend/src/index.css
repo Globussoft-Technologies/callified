@@ -1610,6 +1610,7 @@ html[data-theme='dark'] .disposition-settings-error { color: #fca5a5; background
   #root {
     padding: 1rem;
     max-width: 100vw;
+    box-sizing: border-box;
     overflow-x: hidden;
   }
 

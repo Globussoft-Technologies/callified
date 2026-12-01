@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/smtp"
 	"strings"
+	"time"
 
 	"go.uber.org/zap"
 )
@@ -37,6 +38,10 @@ func New(host string, port int, user, password, fromName, appURL string, log *za
 	}
 }
 
+func (s *Service) Configured() bool {
+	return s != nil && s.host != "" && s.port > 0 && s.user != "" && s.password != ""
+}
+
 // Send sends a plain HTML email.
 func (s *Service) Send(to, subject, htmlBody string) error {
 	if s.user == "" || s.password == "" {
@@ -52,9 +57,13 @@ func (s *Service) Send(to, subject, htmlBody string) error {
 	auth := smtp.PlainAuth("", s.user, s.password, s.host)
 
 	// Dial manually for STARTTLS support
-	conn, err := net.Dial("tcp", addr)
+	conn, err := net.DialTimeout("tcp", addr, 10*time.Second)
 	if err != nil {
 		return fmt.Errorf("email dial: %w", err)
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(15 * time.Second)); err != nil {
+		return fmt.Errorf("email deadline: %w", err)
 	}
 	client, err := smtp.NewClient(conn, s.host)
 	if err != nil {
@@ -82,9 +91,13 @@ func (s *Service) Send(to, subject, htmlBody string) error {
 	if err != nil {
 		return fmt.Errorf("email data: %w", err)
 	}
-	defer w.Close()
-	_, err = w.Write(msg)
-	return err
+	if _, err := w.Write(msg); err != nil {
+		return fmt.Errorf("email write: %w", err)
+	}
+	if err := w.Close(); err != nil {
+		return fmt.Errorf("email delivery: %w", err)
+	}
+	return nil
 }
 
 // SendWelcome sends a welcome email to a new user.
