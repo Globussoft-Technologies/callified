@@ -468,6 +468,7 @@ export default function TopHeader({ userRole, currentUser, handleLogout, apiFetc
               <div className="top-user-summary">
                 <strong>{userName}</strong>
                 <span>{currentUser.email}</span>
+                {currentUser.username && <small>Username: {currentUser.username}</small>}
                 {orgName && <small>{orgName}</small>}
               </div>
               <button type="button" role="menuitem" aria-expanded={helpOpen} aria-controls="top-user-guides"

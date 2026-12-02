@@ -417,7 +417,7 @@ func (s *Server) teamMembersTemplateCSV(w http.ResponseWriter, _ *http.Request) 
 	w.Header().Set("Content-Type", "text/csv")
 	w.Header().Set("Content-Disposition", `attachment; filename="team_members_template.csv"`)
 	wr := csv.NewWriter(w)
-	_ = wr.Write([]string{"full_name", "email", "password", "role"})
+	_ = wr.Write([]string{"full_name", "email", "password", "role", "username"})
 	wr.Flush()
 }
 
@@ -465,8 +465,8 @@ func (s *Server) importTeamMembersCSV(w http.ResponseWriter, r *http.Request) {
 	created := 0
 	rowNum := 1
 	get := func(row []string, key string) string {
-		i := idx[key]
-		if i < 0 || i >= len(row) {
+		i, exists := idx[key]
+		if !exists || i < 0 || i >= len(row) {
 			return ""
 		}
 		return strings.TrimSpace(row[i])
@@ -484,6 +484,12 @@ func (s *Server) importTeamMembersCSV(w http.ResponseWriter, r *http.Request) {
 		}
 		fullName := get(row, "full_name")
 		email := strings.ToLower(get(row, "email"))
+		username := db.NormalizeUsername(get(row, "username"))
+		if username != "" && !db.ValidUsername(username) {
+			errorsOut = append(errorsOut, rowError{Row: rowNum, Email: email, Error: "invalid username"})
+			continue
+		}
+
 		password := get(row, "password")
 		role := normalizeRole(get(row, "role"))
 		if fullName == "" && email == "" && password == "" && get(row, "role") == "" {
@@ -515,7 +521,11 @@ func (s *Server) importTeamMembersCSV(w http.ResponseWriter, r *http.Request) {
 			errorsOut = append(errorsOut, rowError{Row: rowNum, Email: email, Error: "could not hash password"})
 			continue
 		}
-		if _, err := s.db.CreateUserWithRole(email, hash, fullName, role, ac.OrgID); err != nil {
+		if _, err := s.db.CreateManagedUser(email, hash, fullName, role, ac.OrgID, nil, username); err != nil {
+			if errors.Is(err, db.ErrUsernameUnavailable) {
+				errorsOut = append(errorsOut, rowError{Row: rowNum, Email: email, Error: "username already assigned"})
+				continue
+			}
 			s.logger.Sugar().Errorw("importTeamMembersCSV: create user", "err", err)
 			errorsOut = append(errorsOut, rowError{Row: rowNum, Email: email, Error: "could not create user"})
 			continue
@@ -557,6 +567,7 @@ func (s *Server) inviteTeamMember(w http.ResponseWriter, r *http.Request) {
 	ac := getAuth(r)
 	var body struct {
 		Email    string `json:"email"`
+		Username string `json:"username"`
 		FullName string `json:"full_name"`
 		Role     string `json:"role"`
 		Password string `json:"password"`
@@ -566,6 +577,12 @@ func (s *Server) inviteTeamMember(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	body.Email = strings.TrimSpace(strings.ToLower(body.Email))
+	body.Username = db.NormalizeUsername(body.Username)
+	if body.Username != "" && !db.ValidUsername(body.Username) {
+		writeError(w, 400, "Invalid username. Use 3–32 characters, starting with a letter, with letters, numbers, dots, underscores or hyphens.")
+		return
+	}
+
 	body.FullName = strings.TrimSpace(body.FullName)
 	if body.Email == "" {
 		writeError(w, http.StatusBadRequest, "Email is required.")
@@ -603,8 +620,12 @@ func (s *Server) inviteTeamMember(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	id, err := s.db.CreateUserWithRole(body.Email, hash, body.FullName, role, ac.OrgID)
+	id, err := s.db.CreateManagedUser(body.Email, hash, body.FullName, role, ac.OrgID, nil, body.Username)
 	if err != nil {
+		if errors.Is(err, db.ErrUsernameUnavailable) {
+			writeError(w, 409, "Username is already assigned. Choose a different username.")
+			return
+		}
 		errMsg := err.Error()
 		if strings.Contains(errMsg, "1062") || strings.Contains(errMsg, "Duplicate") {
 			writeError(w, http.StatusConflict, "A user with this email already exists.")

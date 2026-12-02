@@ -196,7 +196,7 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	// ── Subscription Management (Super Admin) ─────────────────────────────────
 	mux.HandleFunc("GET /api/admin/subscriptions", superAdmin(s.listAdminSubscriptions))
 	mux.HandleFunc("POST /api/admin/subscriptions", superAdmin(s.createOrUpdateSubscription))
-	mux.HandleFunc("GET /api/admin/subscriptions/{email}", superAdmin(s.getSubscription))
+	mux.HandleFunc("GET /api/admin/subscriptions/{email}", superAdmin(s.getAdminSubscription))
 	mux.HandleFunc("POST /api/admin/subscriptions/{id}/reconcile", superAdmin(s.reconcileSuperAdminBilling))
 	mux.HandleFunc("GET /api/admin/organizations", superAdmin(s.listSuperAdminOrganizations))
 	mux.HandleFunc("POST /api/admin/organizations", superAdmin(s.saveSuperAdminOrganization))

@@ -29,7 +29,7 @@ const teamInviteSchema = `CREATE TABLE IF NOT EXISTS team_invites (
 	INDEX idx_team_invites_expires (expires_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`
 
-func (d *DB) IssueSuperAdminTenantInvite(ctx context.Context, orgID, actorID int64, email, name, token string) (string, error) {
+func (d *DB) IssueSuperAdminTenantInvite(ctx context.Context, orgID, actorID int64, email, name, token string, username ...string) (string, error) {
 	tx, err := d.pool.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelSerializable})
 	if err != nil {
 		return "", err
@@ -59,6 +59,16 @@ func (d *DB) IssueSuperAdminTenantInvite(ctx context.Context, orgID, actorID int
 	if recent {
 		return "", ErrAdminInviteCooldown
 	}
+	if len(username) > 0 {
+		if username[0] == "" {
+			// Resending without a username returns the pending account to email-only login.
+			if _, err := tx.ExecContext(ctx, "DELETE FROM account_usernames WHERE email=?", email); err != nil {
+				return "", err
+			}
+		} else if err := reserveAccountUsername(ctx, tx, email, username[0]); err != nil {
+			return "", err
+		}
+	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM team_invites WHERE org_id=? AND email=? AND role='Admin' AND accepted_at IS NULL`, orgID, email); err != nil {
 		return "", err
 	}
@@ -75,6 +85,58 @@ func (d *DB) IssueSuperAdminTenantInvite(ctx context.Context, orgID, actorID int
 		return "", err
 	}
 	return org, tx.Commit()
+}
+
+// CreateSuperAdminTenantAdmin creates a login without sending an invitation.
+// Tenant state, global identity, username and audit writes are checked atomically.
+func (d *DB) CreateSuperAdminTenantAdmin(ctx context.Context, orgID, actorID int64, email, name, hash, username string) (int64, error) {
+	tx, err := d.pool.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelSerializable})
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	var org string
+	if err := lockSuperAdminOrg(ctx, tx, orgID, &org); err != nil {
+		return 0, err
+	}
+	var suspended, conflict bool
+	err = tx.QueryRowContext(ctx, `SELECT
+		EXISTS(SELECT 1 FROM organization_suspensions WHERE org_id=?),
+		EXISTS(SELECT 1 FROM users WHERE email=?) OR EXISTS(SELECT 1 FROM team_invites
+			WHERE email=? AND accepted_at IS NULL AND expires_at>NOW())`, orgID, email, email).Scan(&suspended, &conflict)
+	if err != nil {
+		return 0, err
+	}
+	if suspended {
+		return 0, ErrOrgState
+	}
+	if conflict {
+		return 0, ErrAdminInviteConflict
+	}
+	if username != "" {
+		if err := reserveAccountUsername(ctx, tx, email, username); err != nil {
+			return 0, err
+		}
+	} else {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM account_usernames WHERE email=?", email); err != nil {
+			return 0, err
+		}
+	}
+	res, err := tx.ExecContext(ctx, `INSERT INTO users (email,password_hash,full_name,role,org_id) VALUES (?,?,?,'Admin',?)`, email, hash, name, orgID)
+	if err != nil {
+		if isMySQLError(err, 1062) {
+			return 0, ErrAdminInviteConflict
+		}
+		return 0, err
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return 0, err
+	}
+	if err := writeSuperAdminAudit(ctx, tx, actorID, orgID, fmt.Sprintf("admin.created:%d", id)); err != nil {
+		return 0, err
+	}
+	return id, tx.Commit()
 }
 
 // AcceptTeamInvite locks the tenant before claiming the invitation and creating the user.
@@ -245,10 +307,30 @@ func (d *DB) GetTeamInviteToken(id, orgID int64) (string, error) {
 // DeleteTeamInvite removes a pending invite (Admin cancels before acceptance).
 // Scoped to org so an admin in one org can't cancel another org's invite.
 func (d *DB) DeleteTeamInvite(id, orgID int64) error {
-	_, err := d.pool.Exec(
-		`DELETE FROM team_invites WHERE id=? AND org_id=? AND accepted_at IS NULL`,
-		id, orgID)
-	return err
+	ctx := context.Background()
+	tx, err := d.pool.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var org, email string
+	// Use the same tenant lock order as invitation acceptance and resending.
+	if err := lockSuperAdminOrg(ctx, tx, orgID, &org); err != nil {
+		return err
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT email FROM team_invites WHERE id=? AND org_id=? AND accepted_at IS NULL FOR UPDATE`, id, orgID).Scan(&email); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM team_invites WHERE id=? AND org_id=? AND accepted_at IS NULL`, id, orgID); err != nil {
+		return err
+	}
+	if err := releaseStaleUsername(ctx, tx, email, ""); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // GetOrgName returns the organization's display name — used in invite emails

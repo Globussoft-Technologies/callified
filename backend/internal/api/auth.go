@@ -211,10 +211,20 @@ type loginRequest struct {
 func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	var req loginRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Email == "" || req.Password == "" {
-		writeError(w, http.StatusBadRequest, "email and password required")
+		writeError(w, http.StatusBadRequest, "username or email and password required")
 		return
 	}
 	req.Email = strings.TrimSpace(strings.ToLower(req.Email))
+	user, err := s.db.GetUserByLogin(req.Email)
+	if err != nil {
+		s.logger.Sugar().Errorw("login: account lookup", "err", err)
+		writeError(w, 500, "internal error")
+		return
+	}
+	// Both aliases share one rate-limit bucket and keep email-based sessions.
+	if user != nil {
+		req.Email = user.Email
+	}
 	clientIP := loginClientIP(r)
 	now := time.Now()
 	if s.loginLimiter != nil {
@@ -224,12 +234,6 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	user, err := s.db.GetUserByEmail(req.Email)
-	if err != nil {
-		s.logger.Sugar().Errorw("login: GetUserByEmail", "err", err)
-		writeError(w, http.StatusInternalServerError, "internal error")
-		return
-	}
 	if user == nil || !db.CheckPassword(req.Password, user.PasswordHash) {
 		if s.loginLimiter != nil {
 			if retryAfter := s.loginLimiter.registerFailure(clientIP, req.Email, now); retryAfter > 0 {
@@ -376,6 +380,7 @@ func (s *Server) me(w http.ResponseWriter, r *http.Request) {
 // and signup. One canonical shape keeps the frontend (AuthContext.jsx,
 // TopHeader.jsx) consistent across all three endpoints.
 func userResponse(s *Server, user *db.User) map[string]any {
+	username, _ := s.db.GetAccountUsername(user)
 	orgName := ""
 	if user.OrgID > 0 {
 		if org, err := s.db.GetOrganizationByID(user.OrgID); err == nil && org != nil {
@@ -391,6 +396,7 @@ func userResponse(s *Server, user *db.User) map[string]any {
 	return map[string]any{
 		"id":               user.ID,
 		"email":            user.Email,
+		"username":         username,
 		"full_name":        user.FullName,
 		"role":             user.Role,
 		"org_id":           user.OrgID,

@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 
 // User mirrors the users table row.
 type User struct {
+	Username       string `json:"username"`
 	ID             int64  `json:"id"`
 	OrgID          int64  `json:"org_id"`
 	Email          string `json:"email"`
@@ -48,14 +50,26 @@ func (d *DB) GetUserByEmail(email string) (*User, error) {
 
 // CreateUser inserts a new user and returns its ID.
 func (d *DB) CreateUser(email, passwordHash, fullName, role string, orgID int64) (int64, error) {
-	res, err := d.pool.Exec(
-		`INSERT INTO users (email, password_hash, full_name, role, org_id) VALUES (?,?,?,?,?)`,
-		email, passwordHash, fullName, role, nullInt64(orgID),
-	)
+	tx, err := d.pool.Begin()
 	if err != nil {
 		return 0, err
 	}
-	return res.LastInsertId()
+	defer tx.Rollback()
+	if err := releaseStaleUsername(context.Background(), tx, email, ""); err != nil {
+		return 0, err
+	}
+	res, err := tx.Exec(`INSERT INTO users (email, password_hash, full_name, role, org_id) VALUES (?,?,?,?,?)`, email, passwordHash, fullName, role, nullInt64(orgID))
+	if err != nil {
+		return 0, err
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return 0, err
+	}
+	if err = tx.Commit(); err != nil {
+		return 0, err
+	}
+	return id, nil
 }
 
 // GetTeamMembers returns all users belonging to the given org.
@@ -64,7 +78,8 @@ func (d *DB) GetTeamMembers(orgID int64) ([]User, error) {
 		`SELECT id, COALESCE(org_id,0), email, '', COALESCE(full_name,''), COALESCE(role,'Member'),
 		        manager_id, COALESCE(is_active,1),
 		        COALESCE(DATE_FORMAT(created_at, '%Y-%m-%dT%H:%i:%sZ'), ''),
-		        COALESCE(DATE_FORMAT(last_login_at, '%Y-%m-%dT%H:%i:%sZ'), '')
+		        COALESCE(DATE_FORMAT(last_login_at, '%Y-%m-%dT%H:%i:%sZ'), ''),
+ COALESCE((SELECT a.username FROM account_usernames a WHERE a.email COLLATE utf8mb4_unicode_ci=users.email COLLATE utf8mb4_unicode_ci),'')
 		 FROM users WHERE org_id=? ORDER BY id ASC`, orgID)
 	if err != nil {
 		return nil, err
@@ -115,8 +130,25 @@ func recordUserLogin(exec schemaExecutor, userID int64) error {
 
 // DeleteUser removes a user scoped to an org (prevents cross-org deletion).
 func (d *DB) DeleteUser(userID, orgID int64) error {
-	_, err := d.pool.Exec(`DELETE FROM users WHERE id=? AND org_id=?`, userID, orgID)
-	return err
+	tx, err := d.pool.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var email string
+	if err := tx.QueryRow(`SELECT email FROM users WHERE id=? AND org_id=? FOR UPDATE`, userID, orgID).Scan(&email); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM account_usernames WHERE email=?`, email); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM users WHERE id=? AND org_id=?`, userID, orgID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // CountAdminsInOrg returns the number of users with role="Admin" in the given

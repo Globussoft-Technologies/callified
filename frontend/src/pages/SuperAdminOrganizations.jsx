@@ -1,4 +1,4 @@
-import { Alert, Button, Input, Modal, Popconfirm, Select, Space, Table, Tag } from 'antd';
+import { Alert, Button, Checkbox, Input, Modal, Popconfirm, Select, Space, Table, Tag } from 'antd';
 import { useEffect, useState } from 'react';
 import { API_URL } from '../constants/api';
 import { formatLastLogin } from '../utils/dateFormat';
@@ -156,6 +156,9 @@ function AdminAccessModal({ org, apiFetch, onClose, onRevoked }) {
   const [notice, setNotice] = useState('');
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
+  const [username, setUsername] = useState('');
+  const [sendInvitation, setSendInvitation] = useState(true);
+  const [adminPassword, setAdminPassword] = useState('');
   useEffect(() => {
     const controller = new AbortController();
     apiFetch(`${API_URL}/admin/organizations/${org.id}/admins`, { signal: controller.signal })
@@ -170,7 +173,8 @@ function AdminAccessModal({ org, apiFetch, onClose, onRevoked }) {
 
   const transferring = mode === 'Transfer billing';
   const resetting = mode === 'Reset link';
-  const inviting = mode === 'Invite admin';
+  const inviting = mode === 'Add admin';
+  const usernameInvalid = Boolean(username.trim()) && !/^[a-z][a-z0-9._-]{2,31}$/.test(username.trim().toLowerCase());
   const renaming = mode === 'Edit name';
   const restoring = mode === 'Restore access';
   const revokingSessions = mode === 'Revoke sessions';
@@ -190,12 +194,12 @@ function AdminAccessModal({ org, apiFetch, onClose, onRevoked }) {
           password,
           ...(transferring && { replacement_admin_id: replacement }),
           ...((inviting || renaming) && { name: name.trim() }),
-          ...(inviting && { email: email.trim() }),
+          ...(inviting && { email: email.trim(), username: username.trim().toLowerCase(), send_invitation: sendInvitation, ...(!sendInvitation && { admin_password: adminPassword }) }),
         }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Could not update admin.');
-      if (resetting || inviting || revokingSessions) {
+      if (resetting || (inviting && sendInvitation) || revokingSessions) {
         setNotice(resetting ? 'Reset link sent to the selected admin’s registered email address.' :
           revokingSessions ? 'Sessions revoked. The admin must sign in again.' : 'Invitation sent.');
       } else {
@@ -205,24 +209,28 @@ function AdminAccessModal({ org, apiFetch, onClose, onRevoked }) {
       setError(err.message);
     } finally {
       setPassword('');
+      setAdminPassword('');
       setBusy(false);
     }
   }
 
   return <Modal open title={`Manage admins: ${org.name}`} onCancel={busy ? undefined : onClose}
     onOk={submit} confirmLoading={busy} cancelButtonProps={{ disabled: busy }}
-    okText={resetting ? 'Send reset link' : inviting ? 'Send invitation' : renaming ? 'Save name' : mode}
+    okText={resetting ? 'Send reset link' : inviting ? (sendInvitation ? 'Send invitation' : 'Create admin') : renaming ? 'Save name' : mode}
     okButtonProps={{
       danger: mode === 'Revoke access' || revokingSessions,
       disabled: !password || (!inviting && !userID) || (needsSecondAdmin && org.active_admins < 2)
-        || (transferring && !replacement) || ((inviting || renaming) && !name.trim()) || (inviting && (!email.trim() || org.suspended))
+        || (transferring && !replacement) || ((inviting || renaming) && !name.trim()) || (inviting && ((!sendInvitation && !adminPassword) || !email.trim() || usernameInvalid || org.suspended))
         || (restoring && org.suspended),
     }}>
     <Space direction="vertical" style={{ display: 'flex' }}>
       <Select aria-label="Admin action" style={{ width: '100%' }}
-        options={['Revoke access', 'Restore access', 'Revoke sessions', 'Transfer billing', 'Reset link', 'Invite admin', 'Edit name'].map(value => ({ value }))}
+        options={['Revoke access', 'Restore access', 'Revoke sessions', 'Transfer billing', 'Reset link', 'Add admin', 'Edit name'].map(value => ({ value }))}
         value={mode} disabled={busy} onChange={value => {
         setMode(value);
+        setUsername('');
+        setAdminPassword('');
+        setSendInvitation(true);
         setUserID(null);
         setReplacement(null);
         setPassword('');
@@ -245,13 +253,26 @@ function AdminAccessModal({ org, apiFetch, onClose, onRevoked }) {
         }} style={{ width: '100%' }}
         options={(admins ?? []).filter(admin => Boolean(admin.inactive) === restoring).map(admin => ({
           value: admin.id,
-          label: admin.has_live_subscription ? `${admin.email} (active subscription)` : admin.email,
+          label: admin.has_live_subscription ? `${admin.email}${admin.username ? ` · ${admin.username}` : ''} (active subscription)` : `${admin.email}${admin.username ? ` · ${admin.username}` : ''}`,
           disabled: needsSecondAdmin && (transferring ? !admin.has_live_subscription : admin.has_live_subscription),
         }))} />}
       {(inviting || renaming) && <Input aria-label="Display name" placeholder="Display name" maxLength={120}
         disabled={busy} value={name} onChange={e => { setName(e.target.value); setNotice(''); }} />}
+      {inviting && <Input aria-label="Username (optional)" placeholder="Username (optional)" autoComplete="off" maxLength={32}
+        status={usernameInvalid ? 'error' : undefined} aria-invalid={usernameInvalid}
+        aria-describedby={usernameInvalid ? 'admin-username-error' : undefined}
+        disabled={busy} value={username} onChange={e => { setUsername(e.target.value); setNotice(''); }} />}
+      {inviting && usernameInvalid && <div id="admin-username-error" role="alert" style={{ color: '#dc2626', fontSize: 12 }}>
+        Start with a letter and use only letters, numbers, ., _ or -.
+      </div>}
       {inviting && <Input aria-label="Admin email" placeholder="Admin email" type="email" maxLength={254}
         disabled={busy} value={email} onChange={e => { setEmail(e.target.value); setNotice(''); }} />}
+      {inviting && <Checkbox checked={sendInvitation} disabled={busy} onChange={e => {
+        setSendInvitation(e.target.checked); setAdminPassword(''); setError(''); setNotice('');
+      }}>Send invitation</Checkbox>}
+      {inviting && !sendInvitation && <Input.Password aria-label="New admin password" placeholder="New admin password"
+        autoComplete="new-password" value={adminPassword} disabled={busy} maxLength={128}
+        onChange={e => setAdminPassword(e.target.value)} />}
       {transferring && <Select virtual={false} aria-label="Replacement admin" placeholder="Replacement admin"
         value={replacement} disabled={busy || !userID} onChange={setReplacement} style={{ width: '100%' }}
         options={(admins ?? []).filter(admin => admin.id !== userID && !admin.inactive).map(admin => ({
@@ -263,7 +284,8 @@ function AdminAccessModal({ org, apiFetch, onClose, onRevoked }) {
         value={password} disabled={busy} onChange={e => setPassword(e.target.value)} />
       <p>{resetting ? 'Emails a one-hour reset link. The password stays unchanged until the admin uses it.' :
         transferring ? 'Moves the active plan to the replacement admin. Organization credits stay unchanged.' :
-          inviting ? 'Sending again replaces the pending invitation. The recipient sets their own password.' :
+          inviting && !sendInvitation ? 'Creates the admin with the password you set, without sending an email. Organization subscription requirements still apply.' :
+          inviting ? 'Sending again replaces the pending invitation. The recipient sets their own password. Email login always works; an optional unique username can also be used.' :
           renaming ? 'The sign-in email stays unchanged.' :
           restoring ? 'Restores the login without reactivating old sessions.' :
           revokingSessions ? 'Signs the admin out without disabling their account.' :

@@ -29,6 +29,9 @@ func New(dsn string) (*DB, error) {
 		return nil, fmt.Errorf("db.New: ping: %w", err)
 	}
 	d := &DB{pool: pool}
+	if err := d.EnsureAccountUsernames(); err != nil {
+		return nil, fmt.Errorf("ensure account usernames: %w", err)
+	}
 	if err := d.EnsureIncomingRoutingTables(); err != nil {
 		return nil, fmt.Errorf("ensure incoming routing: %w", err)
 	}
@@ -112,6 +115,9 @@ func New(dsn string) (*DB, error) {
 	}
 	if _, err := d.pool.Exec(sessionVersionSchema); err != nil {
 		return nil, fmt.Errorf("db.New: ensure session version table: %w", err)
+	}
+	if _, err := d.pool.Exec(`DELETE a FROM account_usernames a WHERE ` + staleUsernamePredicate); err != nil {
+		return nil, fmt.Errorf("db.New: release stale usernames: %w", err)
 	}
 	return d, nil
 }

@@ -161,3 +161,59 @@ records. The retirement record, audit event and suspension tombstone survive.
 5. Validate permissions, schema discovery, late callbacks, and rollback on
    staging before turning on empty-organization purge. Non-empty tenants
    require a separate, verified cleanup and retention workflow.
+
+## Optional usernames
+
+Superadmin's **Invite admin** form accepts an optional username. Leave it blank
+for email-only login. If supplied, it is normalized to lowercase and must be
+3–32 characters, start with a letter and use only letters, digits, dots,
+underscores or hyphens. A unique database index reserves the username across
+all organizations, including pending admin invitations. Resending the invitation
+with a blank username removes its pending reservation. The recipient still
+sets their own password through the invitation link. Existing accounts are not
+automatically assigned usernames.
+
+Login accepts the assigned username or email in the existing `email` request
+field. Both resolve to the same account, use the same password and rate-limit
+bucket, and retain subscription, suspension, active-account and session checks.
+Sessions, billing ownership and password reset links continue to use email.
+The profile and Manage admins list include the assigned username when present.
+
+Deploy backend and frontend together. The backend ensures `account_usernames`
+on startup; the equivalent manual migration is
+`backend/scripts/migrations/20261202_account_usernames.sql`.
+
+Admin **User Management → Add User**, Team Leader **Add Agent**, and
+**Team → Add Team Member** also accept the optional username. Creating the
+user and reserving a supplied username commit together: a duplicate username
+rejects creation without leaving a partial account. Blank usernames keep the
+existing email-only creation flow. These forms retain their existing role and
+organization authorization.
+
+**Edit User** can assign, change or clear the optional username. The account
+and username updates commit atomically and retain organization/manager checks.
+Clearing it disables username login while keeping email login. User and team
+lists show assigned usernames; the signed-in profile menu shows the current
+user's username.
+
+Team CSV imports accept an optional `username` column; it is included in the
+downloadable template. Older files without that column continue to work. Invalid
+or duplicate usernames are reported per row without creating a partial account.
+
+### Add an admin directly or send an invitation
+
+Under **Manage admins → Add admin**, **Send invitation** is checked by default.
+Checked sends the existing invitation email; the recipient chooses their password.
+Unchecked requires a **New admin password** and creates the Admin immediately without email.
+Both modes require the acting Superadmin’s current password and support an optional username.
+Direct creation is atomic, records an `admin.created` audit event, rejects suspended organizations
+and existing accounts or active pending invitations, and preserves existing subscription and credit rules.
+The existing invite API defaults to email delivery when `send_invitation` is omitted;
+`send_invitation: false` requires the separate `admin_password` field.
+
+Username cleanup: deleting an account releases its alias in the same transaction.
+Cancelling an invitation releases its alias only when no account or other live
+invitation owns that email. Expired reservations are reclaimed when reused.
+Startup removes stale mappings left by older versions, preserving existing accounts
+(including disabled accounts) and unexpired pending invitations. Email-only account
+creation clears stale mappings first, so old aliases are not inherited.

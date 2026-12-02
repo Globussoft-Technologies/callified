@@ -43,7 +43,7 @@ func (s *Server) writeSuperAdminLifecycleError(w http.ResponseWriter, err error)
 		writeError(w, http.StatusForbidden, err.Error())
 	case errors.Is(err, db.ErrPurgeApproval), errors.Is(err, db.ErrPurgeDataRemaining):
 		writeError(w, http.StatusConflict, err.Error())
-	case errors.Is(err, db.ErrOrgState), errors.Is(err, db.ErrOrgNameMismatch), errors.Is(err, db.ErrRetirementPending), errors.Is(err, db.ErrAdminInviteConflict), errors.Is(err, db.ErrBillingOwnershipConflict):
+	case errors.Is(err, db.ErrUsernameUnavailable), errors.Is(err, db.ErrOrgState), errors.Is(err, db.ErrOrgNameMismatch), errors.Is(err, db.ErrRetirementPending), errors.Is(err, db.ErrAdminInviteConflict), errors.Is(err, db.ErrBillingOwnershipConflict):
 		writeError(w, http.StatusConflict, err.Error())
 	case errors.Is(err, db.ErrAdminInviteCooldown):
 		w.Header().Set("Retry-After", "60")
@@ -235,11 +235,19 @@ func (s *Server) inviteSuperAdminTenantAdmin(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	var body struct {
-		Name     string `json:"name"`
-		Email    string `json:"email"`
-		Password string `json:"password"`
+		Name           string `json:"name"`
+		Username       string `json:"username"`
+		Email          string `json:"email"`
+		Password       string `json:"password"`
+		SendInvitation *bool  `json:"send_invitation"`
+		AdminPassword  string `json:"admin_password"`
 	}
 	if !decodeSuperAdminBody(w, r, &body) {
+		return
+	}
+	body.Username = db.NormalizeUsername(body.Username)
+	if body.Username != "" && !db.ValidUsername(body.Username) {
+		writeError(w, 400, "If provided, username must be unique: 3–32 characters, starting with a letter, using letters, numbers, dots, underscores or hyphens.")
 		return
 	}
 	name, valid := superAdminName(body.Name)
@@ -257,6 +265,26 @@ func (s *Server) inviteSuperAdminTenantAdmin(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusForbidden, "protected administrator")
 		return
 	}
+	if body.SendInvitation != nil && !*body.SendInvitation {
+		if body.AdminPassword == "" {
+			writeError(w, http.StatusBadRequest, "new admin password required")
+			return
+		}
+		if msg := s.validatePasswordStrong(r.Context(), body.AdminPassword); msg != "" {
+			writeError(w, http.StatusBadRequest, msg)
+			return
+		}
+		hash, err := db.HashPassword(body.AdminPassword)
+		if s.writeSuperAdminLifecycleError(w, err) {
+			return
+		}
+		userID, err := s.db.CreateSuperAdminTenantAdmin(r.Context(), id, actor.ID, strings.ToLower(addr), name, hash, body.Username)
+		if s.writeSuperAdminLifecycleError(w, err) {
+			return
+		}
+		writeJSON(w, http.StatusCreated, map[string]any{"id": userID, "invite_sent": false})
+		return
+	}
 	appURL, err := url.Parse(s.cfg.AppURL)
 	if !s.emailSvc.Configured() || err != nil || appURL.Host == "" || appURL.User != nil || (appURL.Scheme != "https" && appURL.Scheme != "http") {
 		writeError(w, http.StatusServiceUnavailable, "invite email is unavailable")
@@ -267,7 +295,7 @@ func (s *Server) inviteSuperAdminTenantAdmin(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	token := base64.RawURLEncoding.EncodeToString(raw)
-	org, err := s.db.IssueSuperAdminTenantInvite(r.Context(), id, actor.ID, strings.ToLower(addr), name, token)
+	org, err := s.db.IssueSuperAdminTenantInvite(r.Context(), id, actor.ID, strings.ToLower(addr), name, token, body.Username)
 	if s.writeSuperAdminLifecycleError(w, err) {
 		return
 	}

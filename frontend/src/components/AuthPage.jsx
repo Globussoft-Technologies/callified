@@ -1,5 +1,4 @@
 import React, { useState } from 'react';
-import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext';
 import { API_URL } from '../constants/api';
 import loginIcon from '../assets/tg_image_3608761279.png';
@@ -7,9 +6,8 @@ import AppIcon from './common/AppIcon';
 import './AuthPage.css';
 import WorkspacePreloader from './common/WorkspacePreloader';
 
-export default function AuthPage({ redirectTo = '/crm' }) {
+export default function AuthPage() {
   const { login, signup } = useAuth();
-  const navigate = useNavigate();
 
   const [authPage, setAuthPage] = useState('login');
   const [authError, setAuthError] = useState('');
@@ -212,8 +210,8 @@ export default function AuthPage({ redirectTo = '/crm' }) {
                   </>
                 )}
                 <div className="form-group">
-                  <label>Email</label>
-                  <input data-testid="auth-email" className="form-input" type="email" placeholder="you@company.com" required
+                  <label>{authPage === 'login' ? 'Username or Email' : 'Email'}</label>
+                  <input data-testid="auth-email" className="form-input" type={authPage === 'login' ? 'text' : 'email'} autoComplete="username" placeholder={authPage === 'login' ? 'Username or email address' : 'you@company.com'} required
                     value={authForm.email} onChange={e => setAuthForm({ ...authForm, email: e.target.value })} />
                 </div>
                 <div className="form-group">

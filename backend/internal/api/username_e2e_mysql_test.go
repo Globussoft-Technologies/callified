@@ -1,0 +1,389 @@
+package api
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"io"
+	"mime/multipart"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/globussoft/callified-backend/internal/config"
+	"github.com/globussoft/callified-backend/internal/db"
+	rstore "github.com/globussoft/callified-backend/internal/redis"
+	"github.com/go-sql-driver/mysql"
+	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+)
+
+// Creates and drops an isolated schema; never uses an existing tenant database.
+func TestOptionalUsernameEndToEndMySQL(t *testing.T) {
+	dsn := os.Getenv("CALLIFIED_TEST_MYSQL_DSN")
+	if dsn == "" {
+		t.Skip("CALLIFIED_TEST_MYSQL_DSN not configured")
+	}
+	mc, err := mysql.ParseDSN(dsn)
+	require.NoError(t, err)
+	require.True(t, strings.HasPrefix(mc.Addr, "127.0.0.1:") || strings.HasPrefix(mc.Addr, "localhost:"), "this fixture must use a local disposable MySQL server")
+	mc.DBName = ""
+	mc.ParseTime = true
+	adminDB, err := sql.Open("mysql", mc.FormatDSN())
+	require.NoError(t, err)
+	defer adminDB.Close()
+	schema := fmt.Sprintf("callified_username_e2e_%d", time.Now().UnixNano())
+	_, err = adminDB.Exec("CREATE DATABASE `" + schema + "` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci")
+	require.NoError(t, err)
+	defer adminDB.Exec("DROP DATABASE `" + schema + "`")
+	mc.DBName = schema
+	pool, err := sql.Open("mysql", mc.FormatDSN())
+	require.NoError(t, err)
+	defer pool.Close()
+	// Minimal legacy core tables. The real startup migrations extend these.
+	for _, q := range []string{
+		`CREATE TABLE users (id INT AUTO_INCREMENT PRIMARY KEY,org_id INT,email VARCHAR(255) UNIQUE NOT NULL,password_hash VARCHAR(255) NOT NULL,full_name VARCHAR(255),role VARCHAR(50),manager_id BIGINT NULL,is_active BOOLEAN NOT NULL DEFAULT 1,created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)`,
+		`CREATE TABLE organizations (id INT AUTO_INCREMENT PRIMARY KEY,name VARCHAR(255),created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,custom_system_prompt TEXT,system_prompt_mode VARCHAR(16) DEFAULT 'replace',tts_provider VARCHAR(50),tts_voice_id VARCHAR(100),tts_language VARCHAR(10),timezone VARCHAR(100) DEFAULT 'Asia/Kolkata',onboarding_completed BOOLEAN DEFAULT 1)`,
+		`CREATE TABLE products (id INT AUTO_INCREMENT PRIMARY KEY,org_id INT,name VARCHAR(255),website_url TEXT,scraped_info LONGTEXT,manual_notes LONGTEXT,created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)`,
+		`CREATE TABLE campaigns (id INT AUTO_INCREMENT PRIMARY KEY,org_id INT,product_id INT,name VARCHAR(255),status VARCHAR(50),created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)`,
+		`CREATE TABLE org_exotel_accounts (id BIGINT AUTO_INCREMENT PRIMARY KEY,org_id BIGINT,user_id BIGINT,provider VARCHAR(50),name VARCHAR(255),api_key VARCHAR(512),api_token TEXT,api_secret VARCHAR(512),account_sid VARCHAR(255),caller_id VARCHAR(50),app_id VARCHAR(255),created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)`,
+		`CREATE TABLE leads (id INT AUTO_INCREMENT PRIMARY KEY,org_id INT,first_name VARCHAR(255),last_name VARCHAR(255),phone VARCHAR(50))`,
+		`CREATE TABLE campaign_leads (campaign_id INT,lead_id INT)`,
+		`CREATE TABLE call_logs (id INT AUTO_INCREMENT PRIMARY KEY,org_id INT,lead_id INT,campaign_id INT,call_sid VARCHAR(255),status VARCHAR(50),created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)`,
+		`CREATE TABLE call_transcripts (id INT AUTO_INCREMENT PRIMARY KEY,org_id INT,lead_id INT,campaign_id INT,transcript JSON,created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)`,
+		`CREATE TABLE call_reviews (id INT AUTO_INCREMENT PRIMARY KEY,org_id INT,transcript_id INT,appointment_booked BOOLEAN DEFAULT 0)`,
+		`CREATE TABLE org_credits (org_id BIGINT PRIMARY KEY,balance_paise BIGINT DEFAULT 0,rate_per_min_paise INT DEFAULT 500,updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP)`,
+		`CREATE TABLE credit_transactions (id BIGINT AUTO_INCREMENT PRIMARY KEY,org_id BIGINT,delta_paise BIGINT,balance_after_paise BIGINT,type VARCHAR(32),reference VARCHAR(255),call_duration_s FLOAT,rate_per_min_paise INT,notes VARCHAR(255),created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)`,
+	} {
+		_, err = pool.Exec(q)
+		require.NoError(t, err, q)
+	}
+	database, err := db.New(mc.FormatDSN())
+	require.NoError(t, err)
+	defer database.Close()
+	for _, name := range []string{"QA Operator", "QA Alpha", "QA Beta"} {
+		_, err = pool.Exec("INSERT INTO organizations (name) VALUES (?)", name)
+		require.NoError(t, err)
+	}
+	const password = "Local-E2E-Username-Only-2026!"
+	hash, err := db.HashPassword(password)
+	require.NoError(t, err)
+	for _, u := range []struct {
+		email, role string
+		org         int64
+	}{{"super@example.invalid", "SuperAdmin", 1}, {"admin@example.invalid", "Admin", 2}, {"other@example.invalid", "Admin", 3}} {
+		_, err = database.CreateUser(u.email, hash, "QA Account", u.role, u.org)
+		require.NoError(t, err)
+		if u.role == "Admin" {
+			_, err = database.SaveAuditedAdminSubscription(context.Background(), 1, u.org, u.email, time.Now().Add(24*time.Hour), "standard", true, nil)
+			require.NoError(t, err)
+		}
+	}
+	smtpListener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer smtpListener.Close()
+	var mailMu sync.Mutex
+	mailCount := 0
+	go func() {
+		for {
+			c, e := smtpListener.Accept()
+			if e != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				reader := bufio.NewReader(c)
+				fmt.Fprint(c, "220 localhost ESMTP\r\n")
+				for {
+					line, e := reader.ReadString('\n')
+					if e != nil {
+						return
+					}
+					switch {
+					case strings.HasPrefix(line, "EHLO"):
+						fmt.Fprint(c, "250-localhost\r\n250 AUTH PLAIN\r\n")
+					case strings.HasPrefix(line, "AUTH"):
+						fmt.Fprint(c, "235 authenticated\r\n")
+					case strings.HasPrefix(line, "DATA"):
+						fmt.Fprint(c, "354 continue\r\n")
+						for {
+							line, e = reader.ReadString('\n')
+							if e != nil {
+								return
+							}
+							if line == ".\r\n" {
+								break
+							}
+						}
+						mailMu.Lock()
+						mailCount++
+						mailMu.Unlock()
+						fmt.Fprint(c, "250 queued\r\n")
+					case strings.HasPrefix(line, "QUIT"):
+						fmt.Fprint(c, "221 bye\r\n")
+						return
+					default:
+						fmt.Fprint(c, "250 ok\r\n")
+					}
+				}
+			}(c)
+		}
+	}()
+	smtpPort := smtpListener.Addr().(*net.TCPAddr).Port
+	cfg := &config.Config{JWTSecret: "local-username-e2e-signing-secret-for-tests-only", SuperAdminEmail: "super@example.invalid", SMTPHost: "127.0.0.1", SMTPPort: smtpPort, SMTPUser: "sender@example.invalid", SMTPPassword: "local-fixture-only", AppURL: "http://localhost", PublicServerURL: "http://localhost"}
+	srv := New(database, cfg, rstore.New("", zap.NewNop()), nil, nil, zap.NewNop())
+	mux := http.NewServeMux()
+	srv.RegisterRoutes(mux)
+	if dist := os.Getenv("CALLIFIED_USERNAME_E2E_DIST"); dist != "" {
+		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+			file := filepath.Join(dist, filepath.Clean("/"+r.URL.Path))
+			if stat, e := os.Stat(file); e == nil && !stat.IsDir() {
+				http.ServeFile(w, r, file)
+			} else {
+				http.ServeFile(w, r, filepath.Join(dist, "index.html"))
+			}
+		})
+	}
+	httpServer := httptest.NewServer(mux)
+	defer httpServer.Close()
+	request := func(method, path string, body any, token string) (int, map[string]any) {
+		var data io.Reader
+		if body != nil {
+			raw, e := json.Marshal(body)
+			require.NoError(t, e)
+			data = bytes.NewReader(raw)
+		}
+		req, e := http.NewRequest(method, httpServer.URL+path, data)
+		require.NoError(t, e)
+		req.Header.Set("Content-Type", "application/json")
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		res, e := http.DefaultClient.Do(req)
+		require.NoError(t, e)
+		defer res.Body.Close()
+		raw, e := io.ReadAll(res.Body)
+		require.NoError(t, e)
+		var decoded map[string]any
+		_ = json.Unmarshal(raw, &decoded)
+		if res.StatusCode >= 500 {
+			t.Logf("%s %s: %s", method, path, raw)
+		}
+		return res.StatusCode, decoded
+	}
+	login := func(identifier string, want int) map[string]any {
+		code, data := request("POST", "/api/auth/login", map[string]any{"email": identifier, "password": password}, "")
+		require.Equal(t, want, code, "login %s: %v", identifier, data)
+		return data
+	}
+	at := login("admin@example.invalid", 200)["access_token"].(string)
+	st := login("super@example.invalid", 200)["access_token"].(string)
+	create := func(email, username string, token string, want int) int64 {
+		code, data := request("POST", "/api/users", map[string]any{"email": email, "username": username, "password": password, "full_name": "QA Agent", "role": "Agent"}, token)
+		require.Equal(t, want, code, "create: %v", data)
+		if want == 201 {
+			return int64(data["id"].(float64))
+		}
+		return 0
+	}
+	id := create("agent@example.invalid", "First.Agent", at, 201)
+	first := login("FIRST.AGENT", 200)
+	emailLogin := login("agent@example.invalid", 200)
+	require.Equal(t, first["user"].(map[string]any)["id"], emailLogin["user"].(map[string]any)["id"])
+	require.Equal(t, "first.agent", first["user"].(map[string]any)["username"])
+	otherToken := login("other@example.invalid", 200)["access_token"].(string)
+	create("duplicate@example.invalid", "FIRST.AGENT", otherToken, 409)
+	duplicate, err := database.GetUserByEmail("duplicate@example.invalid")
+	require.NoError(t, err)
+	require.Nil(t, duplicate)
+	create("emailonly@example.invalid", "", at, 201)
+	login("emailonly@example.invalid", 200)
+	code, data := request("PUT", "/api/users/"+strconv.FormatInt(id, 10), map[string]any{"username": "Changed.Agent"}, at)
+	require.Equal(t, 200, code, data)
+	login("first.agent", 401)
+	login("changed.agent", 200)
+	login("agent@example.invalid", 200)
+	code, data = request("PUT", "/api/users/"+strconv.FormatInt(id, 10), map[string]any{"username": ""}, at)
+	require.Equal(t, 200, code, data)
+	login("changed.agent", 401)
+	login("agent@example.invalid", 200)
+	second := create("second@example.invalid", "taken.name", at, 201)
+	code, data = request("PUT", "/api/users/"+strconv.FormatInt(id, 10), map[string]any{"username": "taken.name", "full_name": "Should Not Save"}, at)
+	require.Equal(t, 409, code, data)
+	target, err := database.GetUserByEmail("agent@example.invalid")
+	require.NoError(t, err)
+	require.Equal(t, "QA Agent", target.FullName)
+	code, _ = request("PUT", "/api/users/"+strconv.FormatInt(second, 10), map[string]any{"username": "steal.name"}, otherToken)
+	require.Equal(t, 404, code)
+	code, data = request("POST", "/api/team/invite", map[string]any{"email": "team@example.invalid", "username": "team.name", "password": password, "full_name": "QA Team", "role": "Agent"}, at)
+	require.Equal(t, 201, code, data)
+	login("team.name", 200)
+	// Real CSV parser, real unique indexes, with and without the optional column.
+	for _, tc := range []struct {
+		text    string
+		created int
+	}{{"full_name,email,password,role,username\nCSV,csv@example.invalid," + password + ",Agent,csv.name\nDuplicate,csvdupe@example.invalid," + password + ",Agent,TAKEN.NAME\n", 1}, {"full_name,email,password,role\nLegacy,legacy@example.invalid," + password + ",Agent\n", 1}} {
+		var buf bytes.Buffer
+		writer := multipart.NewWriter(&buf)
+		f, e := writer.CreateFormFile("file", "users.csv")
+		require.NoError(t, e)
+		_, e = io.WriteString(f, tc.text)
+		require.NoError(t, e)
+		require.NoError(t, writer.Close())
+		req, e := http.NewRequest("POST", httpServer.URL+"/api/team/import-csv", &buf)
+		require.NoError(t, e)
+		req.Header.Set("Authorization", "Bearer "+at)
+		req.Header.Set("Content-Type", writer.FormDataContentType())
+		res, e := http.DefaultClient.Do(req)
+		require.NoError(t, e)
+		raw, _ := io.ReadAll(res.Body)
+		res.Body.Close()
+		var result map[string]any
+		require.NoError(t, json.Unmarshal(raw, &result), string(raw))
+		require.Equal(t, 200, res.StatusCode, string(raw))
+		require.EqualValues(t, tc.created, result["created"], string(raw))
+	}
+	login("csv.name", 200)
+	login("legacy@example.invalid", 200)
+	// Direct admin creation does not depend on SMTP or create an invitation.
+	direct := map[string]any{"name": "QA Direct Admin", "email": "direct@example.invalid", "username": "direct.admin", "password": password, "send_invitation": false, "admin_password": password}
+	originalEmailService := srv.emailSvc
+	srv.emailSvc = nil
+	code, data = request("POST", "/api/admin/organizations/2/admins/invite", direct, st)
+	srv.emailSvc = originalEmailService
+	require.Equal(t, 201, code, data)
+	login("direct.admin", 200)
+	login("direct@example.invalid", 200)
+	var pending int
+	require.NoError(t, pool.QueryRow("SELECT COUNT(*) FROM team_invites WHERE email=?", "direct@example.invalid").Scan(&pending))
+	require.Zero(t, pending)
+	code, _ = request("POST", "/api/admin/organizations/2/admins/invite", direct, st)
+	require.Equal(t, 409, code)
+	direct["email"] = "directblank@example.invalid"
+	direct["username"] = ""
+	code, data = request("POST", "/api/admin/organizations/2/admins/invite", direct, st)
+	require.Equal(t, 201, code, data)
+	login("directblank@example.invalid", 200)
+	direct["email"] = "directmissing@example.invalid"
+	direct["admin_password"] = ""
+	code, _ = request("POST", "/api/admin/organizations/2/admins/invite", direct, st)
+	require.Equal(t, 400, code)
+	direct["admin_password"] = password
+	direct["password"] = "wrong-password"
+	code, _ = request("POST", "/api/admin/organizations/2/admins/invite", direct, st)
+	require.Equal(t, 403, code)
+	// Superadmin assignment, local SMTP delivery and public acceptance.
+	code, data = request("POST", "/api/admin/organizations/2/admins/invite", map[string]any{"name": "QA Invited", "email": "invited@example.invalid", "username": "invited.admin", "password": password}, st)
+	require.Equal(t, 200, code, data)
+	var inviteToken string
+	require.NoError(t, pool.QueryRow("SELECT token FROM team_invites WHERE email=?", "invited@example.invalid").Scan(&inviteToken))
+	code, data = request("POST", "/api/invite/"+inviteToken+"/accept", map[string]any{"password": password}, "")
+	require.Equal(t, 200, code, data)
+	login("invited.admin", 200)
+	code, _ = request("POST", "/api/invite/"+inviteToken+"/accept", map[string]any{"password": password}, "")
+	require.Equal(t, 410, code)
+	code, data = request("POST", "/api/admin/organizations/2/admins/invite", map[string]any{"name": "QA Email Only", "email": "invitedblank@example.invalid", "password": password}, st)
+	require.Equal(t, 200, code, data)
+	require.NoError(t, pool.QueryRow("SELECT token FROM team_invites WHERE email=?", "invitedblank@example.invalid").Scan(&inviteToken))
+	code, data = request("POST", "/api/invite/"+inviteToken+"/accept", map[string]any{"password": password}, "")
+	require.Equal(t, 200, code, data)
+	login("invitedblank@example.invalid", 200)
+	mailMu.Lock()
+	require.Equal(t, 2, mailCount)
+	mailMu.Unlock()
+	// Both aliases must share the same password-failure budget.
+	for i := 0; i < 3; i++ {
+		for _, alias := range []string{"taken.name", "second@example.invalid"} {
+			code, _ = request("POST", "/api/auth/login", map[string]any{"email": alias, "password": "wrong"}, "")
+			if i == 2 {
+				require.Equal(t, 429, code)
+			} else {
+				require.Equal(t, 401, code)
+			}
+		}
+	}
+	srv.loginLimiter = newLoginRateLimiter() // independent scenario after intentional rate-limit exhaustion
+	// Username lifecycle: deletion, cancellation, expiry and live reservation safety.
+	deletedID := create("deleted@example.invalid", "deleted.alias", at, 201)
+	require.NoError(t, database.DeleteUser(deletedID, 3)) // wrong tenant must do nothing
+	login("deleted.alias", 200)
+	require.NoError(t, database.DeleteUser(deletedID, 2))
+	login("deleted.alias", 401)
+	create("deleted@example.invalid", "", at, 201)
+	require.Equal(t, "", login("deleted@example.invalid", 200)["user"].(map[string]any)["username"])
+	login("deleted.alias", 401)
+	create("reused@example.invalid", "deleted.alias", otherToken, 201)
+	login("deleted.alias", 200)
+	seedReservation := func(addr, alias string, live bool) int64 {
+		expiry := time.Now().Add(time.Hour)
+		if !live {
+			expiry = time.Now().Add(-time.Hour)
+		}
+		result, e := pool.Exec("INSERT INTO team_invites (org_id,email,full_name,role,token,expires_at) VALUES (2,?,'QA Pending','Admin',?,?)", addr, "fixture-"+alias, expiry)
+		require.NoError(t, e)
+		id, e := result.LastInsertId()
+		require.NoError(t, e)
+		_, e = pool.Exec("INSERT INTO account_usernames (email,username) VALUES (?,?)", addr, alias)
+		require.NoError(t, e)
+		return id
+	}
+	cancelID := seedReservation("cancelled@example.invalid", "cancelled.alias", true)
+	require.NoError(t, database.DeleteTeamInvite(cancelID, 3)) // no access to another tenant's invitation
+	create("blockedcancel@example.invalid", "cancelled.alias", otherToken, 409)
+	require.NoError(t, database.DeleteTeamInvite(cancelID, 2))
+	create("cancelreuse@example.invalid", "cancelled.alias", otherToken, 201)
+	seedReservation("expired@example.invalid", "expired.alias", false)
+	create("expiryreuse@example.invalid", "expired.alias", otherToken, 201)
+	login("expired.alias", 200)
+	seedReservation("expiredblank@example.invalid", "expired.blank", false)
+	create("expiredblank@example.invalid", "", at, 201)
+	require.Empty(t, login("expiredblank@example.invalid", 200)["user"].(map[string]any)["username"])
+	login("expired.blank", 401)
+	seedReservation("liveinvite@example.invalid", "live.alias", true)
+	create("liveconflict@example.invalid", "live.alias", otherToken, 409)
+	// Cancelling an old invite must not delete a current account's alias.
+	activeID := create("activeinvite@example.invalid", "active.alias", at, 201)
+	require.Positive(t, activeID)
+	result, e := pool.Exec("INSERT INTO team_invites (org_id,email,role,token,expires_at) VALUES (2,'activeinvite@example.invalid','Admin','old-fixture',DATE_ADD(NOW(),INTERVAL 1 HOUR))")
+	require.NoError(t, e)
+	oldInviteID, e := result.LastInsertId()
+	require.NoError(t, e)
+	require.NoError(t, database.DeleteTeamInvite(oldInviteID, 2))
+	login("active.alias", 200)
+	// Restart cleanup repairs mappings left behind by the previous version.
+	_, e = pool.Exec("INSERT INTO account_usernames (email,username) VALUES ('orphan@example.invalid','orphan.alias')")
+	require.NoError(t, e)
+	seedReservation("startupexpired@example.invalid", "startup.expired", false)
+	reopened, e := db.New(mc.FormatDSN())
+	require.NoError(t, e)
+	require.NoError(t, reopened.Close())
+	var remaining int
+	require.NoError(t, pool.QueryRow("SELECT COUNT(*) FROM account_usernames WHERE username IN ('orphan.alias','startup.expired')").Scan(&remaining))
+	require.Zero(t, remaining)
+	require.NoError(t, pool.QueryRow("SELECT COUNT(*) FROM account_usernames WHERE username IN ('active.alias','live.alias')").Scan(&remaining))
+	require.Equal(t, 2, remaining)
+	// Persist browser-test connection details, with synthetic accounts only.
+	if ready := os.Getenv("CALLIFIED_USERNAME_E2E_READY"); ready != "" {
+		raw, _ := json.Marshal(map[string]any{"url": httpServer.URL, "password": password, "admin_email": "admin@example.invalid", "super_email": "super@example.invalid", "schema": schema})
+		require.NoError(t, os.WriteFile(ready, raw, 0600))
+		t.Log("API checks passed; browser harness ready")
+		deadline := time.Now().Add(8 * time.Minute)
+		for time.Now().Before(deadline) {
+			if _, e := os.Stat(ready + ".done"); e == nil {
+				return
+			}
+			time.Sleep(time.Second)
+		}
+		t.Fatal("browser harness timed out")
+	}
+}

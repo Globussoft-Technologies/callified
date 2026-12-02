@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -107,14 +108,36 @@ func (d *DB) EnsureRBACTables() error {
 
 // CreateManagedUser inserts a user created directly by an Admin or Team Leader
 // (as opposed to the email-invite flow). managerID may be nil.
-func (d *DB) CreateManagedUser(email, passwordHash, fullName, role string, orgID int64, managerID *int64) (int64, error) {
-	res, err := d.pool.Exec(
-		`INSERT INTO users (email, password_hash, full_name, role, org_id, manager_id) VALUES (?,?,?,?,?,?)`,
-		email, passwordHash, fullName, role, nullInt64(orgID), nullInt64Ptr(managerID))
+func (d *DB) CreateManagedUser(email, passwordHash, fullName, role string, orgID int64, managerID *int64, username ...string) (int64, error) {
+	tx, err := d.pool.Begin()
 	if err != nil {
 		return 0, err
 	}
-	return res.LastInsertId()
+	defer tx.Rollback()
+	value := ""
+	if len(username) > 0 {
+		value = NormalizeUsername(username[0])
+	}
+	if value != "" {
+		err = reserveAccountUsername(context.Background(), tx, email, value)
+	} else {
+		err = releaseStaleUsername(context.Background(), tx, email, "")
+	}
+	if err != nil {
+		return 0, err
+	}
+	res, err := tx.Exec(`INSERT INTO users (email, password_hash, full_name, role, org_id, manager_id) VALUES (?,?,?,?,?,?)`, email, passwordHash, fullName, role, nullInt64(orgID), nullInt64Ptr(managerID))
+	if err != nil {
+		return 0, err
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return 0, err
+	}
+	if err = tx.Commit(); err != nil {
+		return 0, err
+	}
+	return id, nil
 }
 
 // GetUsersByOrg returns all dashboard users for an org with their RBAC fields.
@@ -123,7 +146,8 @@ func (d *DB) GetUsersByOrg(orgID int64) ([]User, error) {
 		`SELECT id, COALESCE(org_id,0), email, '', COALESCE(full_name,''), COALESCE(role,'Agent'),
 		        manager_id, COALESCE(is_active,1),
 		        COALESCE(DATE_FORMAT(created_at, '%Y-%m-%dT%H:%i:%sZ'), ''),
-		        COALESCE(DATE_FORMAT(last_login_at, '%Y-%m-%dT%H:%i:%sZ'), '')
+		        COALESCE(DATE_FORMAT(last_login_at, '%Y-%m-%dT%H:%i:%sZ'), ''),
+ COALESCE((SELECT a.username FROM account_usernames a WHERE a.email COLLATE utf8mb4_unicode_ci=users.email COLLATE utf8mb4_unicode_ci),'')
 		 FROM users WHERE org_id=? ORDER BY full_name, email`, orgID)
 	if err != nil {
 		return nil, err
@@ -138,7 +162,8 @@ func (d *DB) GetAgentsByManager(managerID int64) ([]User, error) {
 		`SELECT id, COALESCE(org_id,0), email, '', COALESCE(full_name,''), COALESCE(role,'Agent'),
 		        manager_id, COALESCE(is_active,1),
 		        COALESCE(DATE_FORMAT(created_at, '%Y-%m-%dT%H:%i:%sZ'), ''),
-		        COALESCE(DATE_FORMAT(last_login_at, '%Y-%m-%dT%H:%i:%sZ'), '')
+		        COALESCE(DATE_FORMAT(last_login_at, '%Y-%m-%dT%H:%i:%sZ'), ''),
+ COALESCE((SELECT a.username FROM account_usernames a WHERE a.email COLLATE utf8mb4_unicode_ci=users.email COLLATE utf8mb4_unicode_ci),'')
 		 FROM users WHERE manager_id=? ORDER BY full_name, email`, managerID)
 	if err != nil {
 		return nil, err
@@ -172,7 +197,31 @@ func (d *DB) GetUserByIDInOrgWithRole(userID, orgID int64) (*User, error) {
 }
 
 // UpdateUser updates editable user fields. Admin-only scope.
-func (d *DB) UpdateUser(userID, orgID int64, fullName, role string, managerID *int64, isActive bool) error {
+func (d *DB) UpdateUser(userID, orgID int64, fullName, role string, managerID *int64, isActive bool, username ...*string) error {
+	if len(username) > 0 && username[0] != nil {
+		tx, err := d.pool.Begin()
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		var email string
+		if err = tx.QueryRow("SELECT email FROM users WHERE id=? AND org_id=? FOR UPDATE", userID, orgID).Scan(&email); err != nil {
+			return err
+		}
+		normalized := NormalizeUsername(*username[0])
+		if normalized == "" {
+			_, err = tx.Exec("DELETE FROM account_usernames WHERE email=?", email)
+		} else {
+			err = reserveAccountUsername(context.Background(), tx, email, normalized)
+		}
+		if err != nil {
+			return err
+		}
+		if _, err = tx.Exec(`UPDATE users SET full_name=?,role=?,manager_id=?,is_active=? WHERE id=? AND org_id=?`, fullName, role, nullInt64Ptr(managerID), isActive, userID, orgID); err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
 	_, err := d.pool.Exec(
 		`UPDATE users SET full_name=?, role=?, manager_id=?, is_active=? WHERE id=? AND org_id=?`,
 		fullName, role, nullInt64Ptr(managerID), isActive, userID, orgID)
@@ -442,7 +491,7 @@ func scanUsers(rows *sql.Rows) ([]User, error) {
 	for rows.Next() {
 		var u User
 		var managerID sql.NullInt64
-		err := rows.Scan(&u.ID, &u.OrgID, &u.Email, &u.PasswordHash, &u.FullName, &u.Role, &managerID, &u.IsActive, &u.CreatedAt, &u.LastLoginAt)
+		err := rows.Scan(&u.ID, &u.OrgID, &u.Email, &u.PasswordHash, &u.FullName, &u.Role, &managerID, &u.IsActive, &u.CreatedAt, &u.LastLoginAt, &u.Username)
 		if err != nil {
 			return nil, err
 		}

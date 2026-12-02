@@ -12,6 +12,7 @@ import (
 // userCreateRequest is the payload for Admin/Team Leader direct user creation.
 type userCreateRequest struct {
 	Email           string                  `json:"email"`
+	Username        string                  `json:"username"`
 	Password        string                  `json:"password"`
 	FullName        string                  `json:"full_name"`
 	Role            string                  `json:"role"`
@@ -21,10 +22,11 @@ type userCreateRequest struct {
 
 // userUpdateRequest is the payload for editing a user.
 type userUpdateRequest struct {
-	FullName  string `json:"full_name"`
-	Role      string `json:"role"`
-	ManagerID *int64 `json:"manager_id"`
-	IsActive  *bool  `json:"is_active"`
+	Username  *string `json:"username"`
+	FullName  string  `json:"full_name"`
+	Role      string  `json:"role"`
+	ManagerID *int64  `json:"manager_id"`
+	IsActive  *bool   `json:"is_active"`
 }
 
 // normalizeRole validates a dashboard role string.
@@ -66,6 +68,12 @@ func (s *Server) createUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.Email = strings.TrimSpace(strings.ToLower(req.Email))
+	req.Username = db.NormalizeUsername(req.Username)
+	if req.Username != "" && !db.ValidUsername(req.Username) {
+		writeFieldError(w, 400, "Invalid username. Use 3–32 characters, starting with a letter.", map[string]string{"username": "Use letters, numbers, dots, underscores or hyphens."})
+		return
+	}
+
 	req.FullName = strings.TrimSpace(req.FullName)
 	if req.Email == "" {
 		writeFieldError(w, http.StatusBadRequest, "Email is required.", map[string]string{"email": "Email is required"})
@@ -108,8 +116,12 @@ func (s *Server) createUser(w http.ResponseWriter, r *http.Request) {
 		managerID = req.ManagerID
 	}
 
-	id, err := s.db.CreateManagedUser(req.Email, hash, req.FullName, role, ac.OrgID, managerID)
+	id, err := s.db.CreateManagedUser(req.Email, hash, req.FullName, role, ac.OrgID, managerID, req.Username)
 	if err != nil {
+		if errors.Is(err, db.ErrUsernameUnavailable) {
+			writeFieldError(w, 409, "Username is already assigned.", map[string]string{"username": "Choose a different username."})
+			return
+		}
 		s.logger.Sugar().Errorw("createUser", "err", err)
 		writeError(w, http.StatusInternalServerError, "Could not create user. Please try again.")
 		return
@@ -175,6 +187,14 @@ func (s *Server) updateUser(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if req.Username != nil {
+		value := db.NormalizeUsername(*req.Username)
+		if value != "" && !db.ValidUsername(value) {
+			writeError(w, 400, "Invalid username. Use 3–32 characters, starting with a letter, using letters, digits, dots, underscores or hyphens.")
+			return
+		}
+		req.Username = &value
+	}
 	fullName := target.FullName
 	if req.FullName != "" {
 		fullName = strings.TrimSpace(req.FullName)
@@ -198,7 +218,11 @@ func (s *Server) updateUser(w http.ResponseWriter, r *http.Request) {
 		isActive = *req.IsActive
 	}
 
-	if err := s.db.UpdateUser(id, ac.OrgID, fullName, role, managerID, isActive); err != nil {
+	if err := s.db.UpdateUser(id, ac.OrgID, fullName, role, managerID, isActive, req.Username); err != nil {
+		if errors.Is(err, db.ErrUsernameUnavailable) {
+			writeError(w, 409, "Username is already assigned. Choose a different username.")
+			return
+		}
 		s.logger.Sugar().Errorw("updateUser", "err", err)
 		writeError(w, http.StatusInternalServerError, "internal error")
 		return
@@ -323,6 +347,7 @@ func (s *Server) createAgentUnderManager(w http.ResponseWriter, r *http.Request)
 
 	var req struct {
 		Email           string                  `json:"email"`
+		Username        string                  `json:"username"`
 		Password        string                  `json:"password"`
 		FullName        string                  `json:"full_name"`
 		ProviderAccount *providerAccountRequest `json:"provider_account,omitempty"`
@@ -332,6 +357,12 @@ func (s *Server) createAgentUnderManager(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	req.Email = strings.TrimSpace(strings.ToLower(req.Email))
+	req.Username = db.NormalizeUsername(req.Username)
+	if req.Username != "" && !db.ValidUsername(req.Username) {
+		writeFieldError(w, 400, "Invalid username. Use 3–32 characters, starting with a letter.", map[string]string{"username": "Use letters, numbers, dots, underscores or hyphens."})
+		return
+	}
+
 	req.FullName = strings.TrimSpace(req.FullName)
 	if req.Email == "" || req.Password == "" {
 		writeError(w, http.StatusBadRequest, "email and password required")
@@ -357,8 +388,12 @@ func (s *Server) createAgentUnderManager(w http.ResponseWriter, r *http.Request)
 	}
 
 	managerID := caller.ID
-	id, err := s.db.CreateManagedUser(req.Email, hash, req.FullName, db.RoleAgent, ac.OrgID, &managerID)
+	id, err := s.db.CreateManagedUser(req.Email, hash, req.FullName, db.RoleAgent, ac.OrgID, &managerID, req.Username)
 	if err != nil {
+		if errors.Is(err, db.ErrUsernameUnavailable) {
+			writeFieldError(w, 409, "Username is already assigned.", map[string]string{"username": "Choose a different username."})
+			return
+		}
 		s.logger.Sugar().Errorw("createAgentUnderManager", "err", err)
 		writeError(w, http.StatusInternalServerError, "Could not create user. Please try again.")
 		return
@@ -411,8 +446,9 @@ func (s *Server) updateManagedAgent(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req struct {
-		FullName string `json:"full_name"`
-		IsActive *bool  `json:"is_active"`
+		FullName string  `json:"full_name"`
+		Username *string `json:"username"`
+		IsActive *bool   `json:"is_active"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON")
@@ -424,6 +460,14 @@ func (s *Server) updateManagedAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if req.Username != nil {
+		value := db.NormalizeUsername(*req.Username)
+		if value != "" && !db.ValidUsername(value) {
+			writeError(w, 400, "Invalid username. Use 3–32 characters, starting with a letter, using letters, digits, dots, underscores or hyphens.")
+			return
+		}
+		req.Username = &value
+	}
 	fullName := target.FullName
 	if req.FullName != "" {
 		fullName = strings.TrimSpace(req.FullName)
@@ -433,7 +477,11 @@ func (s *Server) updateManagedAgent(w http.ResponseWriter, r *http.Request) {
 		isActive = *req.IsActive
 	}
 
-	if err := s.db.UpdateUser(id, ac.OrgID, fullName, db.RoleAgent, target.ManagerID, isActive); err != nil {
+	if err := s.db.UpdateUser(id, ac.OrgID, fullName, db.RoleAgent, target.ManagerID, isActive, req.Username); err != nil {
+		if errors.Is(err, db.ErrUsernameUnavailable) {
+			writeError(w, 409, "Username is already assigned. Choose a different username.")
+			return
+		}
 		s.logger.Sugar().Errorw("updateManagedAgent", "err", err)
 		writeError(w, http.StatusInternalServerError, "internal error")
 		return

@@ -18,6 +18,7 @@ var (
 )
 
 type SuperAdminTenantAdmin struct {
+	Username            string `json:"username"`
 	ID                  int64  `json:"id"`
 	Email               string `json:"email"`
 	FullName            string `json:"full_name"`
@@ -100,7 +101,7 @@ func (d *DB) TransferTenantAdminSubscription(ctx context.Context, orgID, sourceI
 }
 
 func (d *DB) ListActiveTenantAdmins(ctx context.Context, orgID int64) ([]SuperAdminTenantAdmin, error) {
-	rows, err := d.pool.QueryContext(ctx, `SELECT u.id,u.email,COALESCE(u.full_name,''),NOT COALESCE(u.is_active,1), EXISTS (
+	rows, err := d.pool.QueryContext(ctx, `SELECT u.id,u.email,COALESCE(u.full_name,''),COALESCE((SELECT a.username FROM account_usernames a WHERE a.email COLLATE utf8mb4_unicode_ci=u.email COLLATE utf8mb4_unicode_ci),''),NOT COALESCE(u.is_active,1), EXISTS (
 		SELECT 1 FROM admin_subscriptions s LEFT JOIN admin_subscription_owners bo ON bo.subscription_id=s.id
 		WHERE (bo.owner_user_id=u.id AND bo.owner_org_id=u.org_id OR bo.subscription_id IS NULL AND s.admin_email=u.email)
 		AND s.is_active=1 AND s.expires_at>UTC_TIMESTAMP()),
@@ -114,7 +115,7 @@ func (d *DB) ListActiveTenantAdmins(ctx context.Context, orgID int64) ([]SuperAd
 	admins := make([]SuperAdminTenantAdmin, 0)
 	for rows.Next() {
 		var admin SuperAdminTenantAdmin
-		if err := rows.Scan(&admin.ID, &admin.Email, &admin.FullName, &admin.Inactive, &admin.HasLiveSubscription, &admin.HasSubscription); err != nil {
+		if err := rows.Scan(&admin.ID, &admin.Email, &admin.FullName, &admin.Username, &admin.Inactive, &admin.HasLiveSubscription, &admin.HasSubscription); err != nil {
 			return nil, err
 		}
 		admins = append(admins, admin)

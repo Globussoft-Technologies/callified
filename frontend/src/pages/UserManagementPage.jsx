@@ -72,7 +72,7 @@ export default function UserManagementPage({ apiFetch, API_URL, currentUser }) {
   const [providerAccountsUser, setProviderAccountsUser] = useState(null);
 
   const [form, setForm] = useState({
-    email: '', password: '', full_name: '', role: ROLES.AGENT, manager_id: '',
+    email: '', username: '', password: '', full_name: '', role: ROLES.AGENT, manager_id: '',
     setup_calling: false,
     provider_account: {
       provider: 'exotel', name: '', api_key: '', api_token: '', api_secret: '',
@@ -98,7 +98,7 @@ export default function UserManagementPage({ apiFetch, API_URL, currentUser }) {
 
   const resetForm = () => {
     setForm({
-      email: '', password: '', full_name: '', role: ROLES.AGENT, manager_id: '',
+      email: '', username: '', password: '', full_name: '', role: ROLES.AGENT, manager_id: '',
       setup_calling: false,
       provider_account: {
         provider: 'exotel', name: '', api_key: '', api_token: '', api_secret: '',
@@ -114,6 +114,7 @@ export default function UserManagementPage({ apiFetch, API_URL, currentUser }) {
     setEditingUser(u);
     setForm({
       email: u.email,
+      username: u.username || '',
       password: '',
       full_name: u.full_name || '',
       role: u.role || ROLES.AGENT,
@@ -161,6 +162,7 @@ export default function UserManagementPage({ apiFetch, API_URL, currentUser }) {
     if (!editingUser) return;
     const payload = {
       full_name: form.full_name,
+      username: form.username || '',
       role: form.role,
       is_active: form.is_active,
     };
@@ -169,7 +171,7 @@ export default function UserManagementPage({ apiFetch, API_URL, currentUser }) {
 
     if (isTeamLeader(userRole)) {
       // Team leaders can only update name/active for their agents.
-      const tlPayload = { full_name: form.full_name, is_active: form.is_active };
+      const tlPayload = { full_name: form.full_name, username: form.username || '', is_active: form.is_active };
       try {
         const res = await apiFetch(`${API_URL}/users/${editingUser.id}/agent`, {
           method: 'PUT',
@@ -273,7 +275,7 @@ export default function UserManagementPage({ apiFetch, API_URL, currentUser }) {
           return (
             <tr key={u.id}>
               <td style={tdStyle}>{u.full_name || '—'}</td>
-              <td style={tdStyle}>{u.email}</td>
+              <td style={tdStyle}>{u.email}{u.username && <div style={{ fontSize: 12, color: T.sub }}>Username: {u.username}</div>}</td>
               <td style={tdStyle}>
                 <span style={badge(
                   u.role === ROLES.ADMIN ? '#7c3aed' : u.role === ROLES.TEAM_LEADER ? '#0369a1' : '#047857',
@@ -334,6 +336,7 @@ export default function UserManagementPage({ apiFetch, API_URL, currentUser }) {
         <Modal title={isTeamLeader(userRole) ? 'Add Agent' : 'Add User'} onClose={closeAdd}>
           <form onSubmit={handleCreate}>
             <Field label="Email" type="email" value={form.email} onChange={v => setForm({ ...form, email: v })} required />
+            <Field label="Username (optional)" value={form.username || ''} onChange={v => setForm({ ...form, username: v })} />
             <Field label="Full Name" value={form.full_name} onChange={v => setForm({ ...form, full_name: v })} />
             <Field label="Password" type="password" value={form.password} onChange={v => setForm({ ...form, password: v })} required revealable />
             {isAdmin(userRole) && (
@@ -413,6 +416,7 @@ export default function UserManagementPage({ apiFetch, API_URL, currentUser }) {
               <strong>{editingUser.email}</strong>
             </div>
             <Field label="Full Name" value={form.full_name} onChange={v => setForm({ ...form, full_name: v })} />
+            <Field label="Username (optional; leave blank for email-only login)" value={form.username || ''} onChange={v => setForm({ ...form, username: v })} />
             {isAdmin(userRole) && (
               <>
                 <Select label="Role" value={form.role} onChange={v => setForm({ ...form, role: v })} options={[
