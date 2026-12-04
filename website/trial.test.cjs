@@ -22,9 +22,11 @@ function setup({ crm, account }) {
     fetch: async (url, { body }) => {
       const isCRM = url === '/trial-crm-submit';
       requests.push({ isCRM, email: isCRM ? body.get('contact-email') : JSON.parse(body).email });
-      const ok = (isCRM ? crm : account).shift();
+      const result = (isCRM ? crm : account).shift();
+      if (result instanceof Error) throw result;
+      const ok = result === true;
       return {
-        ok,
+        ok, status: ok ? 200 : result || 422,
         json: async () => ({ ok, provisioned: ok, credentials: { username: values.email, password: 'fixture' } }),
       };
     },
@@ -65,4 +67,17 @@ test('contact details remain editable if neither service accepted the submission
     'original@example.test', 'original@example.test',
     'corrected@example.test', 'corrected@example.test',
   ]);
+});
+
+test('a transport error and an upstream error keep the original payload for retries', async () => {
+  const { inputs, requests, submit } = setup({
+    crm: [new TypeError('Network error'), true],
+    account: [503, true],
+  });
+  await submit();
+  assert.equal(inputs.email.readOnly, true);
+  inputs.email.value = 'changed@example.test';
+  await submit();
+  assert.equal(requests.length, 4);
+  assert.ok(requests.every(r => r.email === 'original@example.test'));
 });

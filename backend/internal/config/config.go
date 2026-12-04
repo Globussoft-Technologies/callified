@@ -30,6 +30,7 @@ type Config struct {
 
 	// Subscription management
 	SuperAdminEmail               string `env:"SUPER_ADMIN_EMAIL" envDefault:""` // Email allowed to manage subscriptions
+	LoginTrustPrivateProxy        bool   `env:"LOGIN_TRUST_PRIVATE_PROXY" envDefault:"false"`
 	SuperAdminEnableEmptyOrgPurge bool   `env:"SUPERADMIN_ENABLE_EMPTY_ORG_PURGE" envDefault:"false"`
 	SupportEmail                  string `env:"SUPPORT_EMAIL"     envDefault:"support@callified.ai"` // Shown on subscription renewal prompts
 

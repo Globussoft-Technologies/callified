@@ -131,7 +131,7 @@ func (s *Server) manageSuperAdminTenantAdmin(w http.ResponseWriter, r *http.Requ
 
 func (s *Server) verifySuperAdminPassword(w http.ResponseWriter, r *http.Request, password string) *db.User {
 	ac := getAuth(r)
-	now, ip := time.Now(), loginClientIP(r)
+	now, ip := time.Now(), s.loginClientIP(r)
 	if retry, blocked := s.loginLimiter.check(ip, ac.Email, now); blocked {
 		writeLoginRateLimitError(w, retry)
 		return nil

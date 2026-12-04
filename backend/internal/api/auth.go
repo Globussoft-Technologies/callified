@@ -215,7 +215,7 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.Email = strings.TrimSpace(strings.ToLower(req.Email))
-	clientIP := loginClientIP(r)
+	clientIP := s.loginClientIP(r)
 	now := time.Now()
 	if s.loginLimiter != nil {
 		if retryAfter, blocked := s.loginLimiter.check(clientIP, "", now); blocked {

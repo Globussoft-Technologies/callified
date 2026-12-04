@@ -71,6 +71,12 @@ let crmSubmitted = false;
 let accountSubmitted = false;
 let submittedContact;
 
+function trialResponseError(response, message) {
+  const error = new Error(message);
+  error.definitive = response.status === 400 || response.status === 422;
+  return error;
+}
+
 async function submitForm(e) {
   e.preventDefault();
   if (accountSubmitted && crmSubmitted) return;
@@ -94,7 +100,7 @@ async function submitForm(e) {
   const crm = crmSubmitted ? Promise.resolve() : fetch('/trial-crm-submit', {
     method: 'POST', body: payload, signal: AbortSignal.timeout(15000),
   }).then(res => {
-    if (!res.ok) throw new Error('CRM could not confirm receipt.');
+    if (!res.ok) throw trialResponseError(res, 'CRM could not confirm receipt.');
     crmSubmitted = true;
   });
 
@@ -105,7 +111,7 @@ async function submitForm(e) {
     signal: AbortSignal.timeout(20000),
   }).then(async res => {
     const result = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(result.error || 'Callified could not process your trial request.');
+    if (!res.ok) throw trialResponseError(res, result.error || 'Callified could not process your trial request.');
     if (result.ok !== true) throw new TypeError('Callified did not confirm account setup.');
     accountSubmitted = true;
     document.getElementById('formSuccess').style.display = '';
@@ -119,7 +125,10 @@ async function submitForm(e) {
   });
 
   const [account, lead] = await Promise.allSettled([signup, crm]);
-  if (accountSubmitted || crmSubmitted) submittedContact = data;
+  // A timeout or upstream error can happen after the server has saved the request.
+  if ([account, lead].some(result => result.status === 'fulfilled' || !result.reason?.definitive)) {
+    submittedContact = data;
+  }
   if (accountSubmitted && crmSubmitted) {
     form.style.display = 'none';
     return;

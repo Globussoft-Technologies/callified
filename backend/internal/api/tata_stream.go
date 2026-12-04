@@ -48,7 +48,7 @@ func (s *Server) rotateTataStreamSecret(w http.ResponseWriter, r *http.Request) 
 }
 func (s *Server) tataStreamURL(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	clientIP := loginClientIP(r)
+	clientIP := s.loginClientIP(r)
 	now := time.Now()
 	if s.tataStreamLimiter != nil {
 		if retryAfter, blocked := s.tataStreamLimiter.check(clientIP, "", now); blocked {

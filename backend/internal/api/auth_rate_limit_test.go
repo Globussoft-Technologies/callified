@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/globussoft/callified-backend/internal/config"
 )
 
 func TestBlockedLoginIPReturnsBeforeAccountLookup(t *testing.T) {
@@ -16,6 +18,8 @@ func TestBlockedLoginIPReturnsBeforeAccountLookup(t *testing.T) {
 	}
 	r := httptest.NewRequest("POST", "/api/auth/login", strings.NewReader(`{"email":"another-user","password":"test-password"}`))
 	r.RemoteAddr = "192.0.2.5:1234"
+	r.Header.Set("X-Forwarded-For", "198.51.100.7, 192.0.2.5")
+	r.Header.Set("X-Real-IP", "198.51.100.7")
 	w := httptest.NewRecorder()
 	// No DB is installed: a lookup on this path is a regression.
 	s.login(w, r)
@@ -90,13 +94,26 @@ func TestLoginRateLimiterUnlocksAfterWindow(t *testing.T) {
 	}
 }
 
-func TestLoginClientIPPrefersForwardedHeaders(t *testing.T) {
+func TestLoginClientIPUsesProxySanitizedAddressOnlyFromLoopback(t *testing.T) {
+	s := &Server{}
 	r := httptest.NewRequest("POST", "/api/auth/login", nil)
-	r.RemoteAddr = "10.0.0.8:4321"
-	r.Header.Set("X-Forwarded-For", "198.51.100.12, 10.0.0.8")
+	r.RemoteAddr = "127.0.0.1:4321"
+	r.Header.Set("X-Forwarded-For", "198.51.100.12, 192.0.2.44")
 	r.Header.Set("X-Real-IP", "192.0.2.44")
 
-	if got := loginClientIP(r); got != "198.51.100.12" {
-		t.Fatalf("expected forwarded IP, got %q", got)
+	if got := s.loginClientIP(r); got != "192.0.2.44" {
+		t.Fatalf("expected proxy-sanitized IP, got %q", got)
+	}
+	r.RemoteAddr = "10.0.0.8:4321"
+	if got := s.loginClientIP(r); got != "10.0.0.8" {
+		t.Fatalf("expected untrusted peer IP, got %q", got)
+	}
+	s.cfg = &config.Config{LoginTrustPrivateProxy: true}
+	if got := s.loginClientIP(r); got != "192.0.2.44" {
+		t.Fatalf("expected private proxy-sanitized IP, got %q", got)
+	}
+	r.RemoteAddr = "203.0.113.19:4321"
+	if got := s.loginClientIP(r); got != "203.0.113.19" {
+		t.Fatalf("expected public peer IP even with private proxy trust enabled, got %q", got)
 	}
 }
