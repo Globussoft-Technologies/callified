@@ -29,6 +29,9 @@ func New(dsn string) (*DB, error) {
 		return nil, fmt.Errorf("db.New: ping: %w", err)
 	}
 	d := &DB{pool: pool}
+	if err := d.EnsureAccountUsernames(); err != nil {
+		return nil, fmt.Errorf("ensure account usernames: %w", err)
+	}
 	if err := d.EnsureIncomingRoutingTables(); err != nil {
 		return nil, fmt.Errorf("ensure incoming routing: %w", err)
 	}
@@ -46,6 +49,9 @@ func New(dsn string) (*DB, error) {
 	}
 	if err := d.EnsureAdminSubscriptionsTable(); err != nil {
 		return nil, fmt.Errorf("db.New: ensure admin subscriptions table: %w", err)
+	}
+	if _, err := d.pool.Exec(billingOwnershipSchema); err != nil {
+		return nil, fmt.Errorf("db.New: ensure subscription ownership table: %w", err)
 	}
 	if err := d.EnsureUserFeatureFlagsTable(); err != nil {
 		return nil, fmt.Errorf("db.New: ensure user feature flags table: %w", err)
@@ -91,6 +97,27 @@ func New(dsn string) (*DB, error) {
 	}
 	if err := d.EnsureAPIKeysTable(); err != nil {
 		return nil, fmt.Errorf("db.New: ensure API keys table: %w", err)
+	}
+	if _, err := d.pool.Exec(superAdminAuditSchema); err != nil {
+		return nil, fmt.Errorf("db.New: ensure superadmin audit table: %w", err)
+	}
+	if _, err := d.pool.Exec(passwordResetSchema); err != nil {
+		return nil, fmt.Errorf("db.New: ensure password reset table: %w", err)
+	}
+	if _, err := d.pool.Exec(organizationSuspensionSchema); err != nil {
+		return nil, fmt.Errorf("db.New: ensure organization suspension table: %w", err)
+	}
+	if _, err := d.pool.Exec(organizationRetirementSchema); err != nil {
+		return nil, fmt.Errorf("db.New: ensure organization retirement table: %w", err)
+	}
+	if _, err := d.pool.Exec(teamInviteSchema); err != nil {
+		return nil, fmt.Errorf("db.New: ensure team invitations table: %w", err)
+	}
+	if _, err := d.pool.Exec(sessionVersionSchema); err != nil {
+		return nil, fmt.Errorf("db.New: ensure session version table: %w", err)
+	}
+	if _, err := d.pool.Exec(`DELETE a FROM account_usernames a WHERE ` + staleUsernamePredicate); err != nil {
+		return nil, fmt.Errorf("db.New: release stale usernames: %w", err)
 	}
 	return d, nil
 }

@@ -102,6 +102,9 @@ func (s *Server) plivoInbound(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Routing unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	if !s.allowOrganizationRequest(w, r, account.OrgID) {
+		return
+	}
 	credit, err := s.db.GetOrgCredit(account.OrgID)
 	unlimited, entitlementErr := s.db.HasUnlimitedManualCalls(r.Context(), account.OrgID)
 	if entitlementErr != nil || (err != nil || !credit.CanStartCall()) && !unlimited {

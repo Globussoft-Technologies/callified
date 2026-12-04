@@ -1,0 +1,4 @@
+CREATE TABLE IF NOT EXISTS account_usernames (
+ email VARCHAR(255) NOT NULL PRIMARY KEY,
+ username VARCHAR(32) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL UNIQUE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

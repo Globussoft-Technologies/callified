@@ -10,12 +10,18 @@ import (
 // AgentTicketClaims authorizes one browser to join one org's manual call.
 type AgentTicketClaims struct {
 	jwt.RegisteredClaims
-	OrgID  int64  `json:"org_id"`
-	UserID int64  `json:"user_id"`
-	Kind   string `json:"kind"`
+	OrgID          int64  `json:"org_id"`
+	UserID         int64  `json:"user_id"`
+	Kind           string `json:"kind"`
+	ActorID        int64  `json:"actor_id,omitempty"`
+	SessionVersion int64  `json:"session_version,omitempty"`
 }
 
 func AgentTicket(secret, callSID string, orgID, userID int64) (string, error) {
+	return UserAgentTicket(secret, callSID, orgID, userID, userID, 0)
+}
+
+func UserAgentTicket(secret, callSID string, orgID, userID, actorID, version int64) (string, error) {
 	if secret == "" || callSID == "" || orgID <= 0 || userID < 0 {
 		return "", fmt.Errorf("missing browser call identity")
 	}
@@ -24,6 +30,7 @@ func AgentTicket(secret, callSID string, orgID, userID int64) (string, error) {
 			Subject: callSID, ExpiresAt: jwt.NewNumericDate(time.Now().Add(2 * time.Minute)),
 		},
 		OrgID: orgID, UserID: userID, Kind: "agent",
+		ActorID: actorID, SessionVersion: version,
 	}).SignedString([]byte(secret))
 }
 

@@ -1,6 +1,7 @@
 package wshandler
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
@@ -9,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -25,7 +27,9 @@ func newTestHandler(t *testing.T) *Handler {
 	log := zap.NewNop()
 	cfg := &config.Config{Port: 8001, GRPCAddr: "localhost:50051"}
 	store := rstore.New("", log) // empty URL → pure in-memory fallback
-	return New(cfg, nil, nil, store, (*db.DB)(nil), log)
+	h := New(cfg, nil, nil, store, (*db.DB)(nil), log)
+	h.organizationSuspended = func(context.Context, int64) (bool, error) { return false, nil }
+	return h
 }
 
 // dialWS connects a test WebSocket client to the given httptest server URL + path.
@@ -405,6 +409,13 @@ func TestDebounceStamp(t *testing.T) {
 // TestBroadcastTranscript_JSONFormat verifies the JSON shape sent to monitor connections.
 func TestBroadcastTranscript_JSONFormat(t *testing.T) {
 	h := newTestHandler(t)
+	h.cfg.JWTSecret = "test-monitor-secret"
+	ticket, err := jwt.NewWithClaims(jwt.SigningMethodHS256, monitorTicketClaims{
+		RegisteredClaims: jwt.RegisteredClaims{ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Minute))},
+		OrgID:            7,
+		Kind:             "monitor",
+	}).SignedString([]byte(h.cfg.JWTSecret))
+	require.NoError(t, err)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/ws/monitor/") {
 			h.ServeMonitor(w, r)
@@ -417,7 +428,7 @@ func TestBroadcastTranscript_JSONFormat(t *testing.T) {
 	callSid := "web_sim_broadcast_test_6000"
 
 	// Start a call
-	callConn := dialWS(t, srv.URL+"?stream_sid="+callSid)
+	callConn := dialWS(t, srv.URL+"?stream_sid="+callSid+"&org_id=7")
 	defer callConn.Close()
 
 	// Wait for session to be registered
@@ -433,7 +444,7 @@ func TestBroadcastTranscript_JSONFormat(t *testing.T) {
 	require.NotNil(t, sess, "session should be registered")
 
 	// Connect a monitor
-	monitorConn := dialWS(t, srv.URL+"/ws/monitor/"+callSid)
+	monitorConn := dialWS(t, srv.URL+"/ws/monitor/"+callSid+"?ticket="+ticket)
 	defer monitorConn.Close()
 
 	// Wait for monitor to attach
