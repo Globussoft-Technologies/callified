@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/globussoft/callified-backend/internal/db"
 	"github.com/golang-jwt/jwt/v5"
 	"go.uber.org/zap"
 )
@@ -171,6 +172,10 @@ func (s *Server) ssoJWT(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else {
+		if !user.IsActive {
+			s.ssoFail(w, r, next, "account_disabled", http.StatusForbidden)
+			return
+		}
 		if !s.allowOrganizationRequest(w, r, user.OrgID) {
 			return
 		}
@@ -178,7 +183,17 @@ func (s *Server) ssoJWT(w http.ResponseWriter, r *http.Request) {
 		// existing user to a different org via SSO — a misissued JWT with the
 		// wrong org_id would otherwise expose another tenant's campaigns/leads.
 		if claimRole != "" && claimRole != user.Role {
-			if err := s.db.UpdateUserRole(user.ID, claimRole); err != nil {
+			var err error
+			if user.OrgID > 0 {
+				err = s.db.UpdateUserRoleInOrg(user.ID, user.OrgID, claimRole)
+			} else {
+				err = s.db.UpdateUserRole(user.ID, claimRole)
+			}
+			if errors.Is(err, db.ErrAdminAccessProtected) {
+				s.ssoFail(w, r, next, "account_disabled", http.StatusForbidden)
+				return
+			}
+			if err != nil {
 				s.logger.Sugar().Warnw("ssoJWT: UpdateUserRole failed",
 					"err", err, "user_id", user.ID, "email", email)
 			} else {

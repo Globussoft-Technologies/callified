@@ -198,16 +198,16 @@ func (d *DB) GetUserByIDInOrgWithRole(userID, orgID int64) (*User, error) {
 
 // UpdateUser updates editable user fields. Admin-only scope.
 func (d *DB) UpdateUser(userID, orgID int64, fullName, role string, managerID *int64, isActive bool, username ...*string) error {
+	tx, err := d.pool.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	email, err := lockTenantEditableUser(tx, orgID, userID)
+	if err != nil {
+		return err
+	}
 	if len(username) > 0 && username[0] != nil {
-		tx, err := d.pool.Begin()
-		if err != nil {
-			return err
-		}
-		defer tx.Rollback()
-		var email string
-		if err = tx.QueryRow("SELECT email FROM users WHERE id=? AND org_id=? FOR UPDATE", userID, orgID).Scan(&email); err != nil {
-			return err
-		}
 		normalized := NormalizeUsername(*username[0])
 		if normalized == "" {
 			_, err = tx.Exec("DELETE FROM account_usernames WHERE email=?", email)
@@ -217,28 +217,38 @@ func (d *DB) UpdateUser(userID, orgID int64, fullName, role string, managerID *i
 		if err != nil {
 			return err
 		}
-		if _, err = tx.Exec(`UPDATE users SET full_name=?,role=?,manager_id=?,is_active=? WHERE id=? AND org_id=?`, fullName, role, nullInt64Ptr(managerID), isActive, userID, orgID); err != nil {
-			return err
-		}
-		return tx.Commit()
 	}
-	_, err := d.pool.Exec(
-		`UPDATE users SET full_name=?, role=?, manager_id=?, is_active=? WHERE id=? AND org_id=?`,
-		fullName, role, nullInt64Ptr(managerID), isActive, userID, orgID)
-	return err
+	if _, err := tx.Exec(`UPDATE users SET full_name=?,role=?,manager_id=?,is_active=? WHERE id=? AND org_id=?`,
+		fullName, role, nullInt64Ptr(managerID), isActive, userID, orgID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // UpdateUserRoleInOrg changes only the dashboard role for a user scoped to an org.
 func (d *DB) UpdateUserRoleInOrg(userID, orgID int64, role string) error {
-	_, err := d.pool.Exec(`UPDATE users SET role=? WHERE id=? AND org_id=?`, role, userID, orgID)
-	return err
+	return d.updateEditableTenantUser(orgID, userID, `UPDATE users SET role=? WHERE id=? AND org_id=?`, role)
 }
 
 // UpdateUserActive toggles the is_active flag for a user. Used by Admin or a
 // Team Leader for their own reports.
-func (d *DB) UpdateUserActive(userID int64, isActive bool) error {
-	_, err := d.pool.Exec(`UPDATE users SET is_active=? WHERE id=?`, isActive, userID)
-	return err
+func (d *DB) UpdateUserActive(userID, orgID int64, isActive bool) error {
+	return d.updateEditableTenantUser(orgID, userID, `UPDATE users SET is_active=? WHERE id=? AND org_id=?`, isActive)
+}
+
+func (d *DB) updateEditableTenantUser(orgID, userID int64, query string, value any) error {
+	tx, err := d.pool.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := lockTenantEditableUser(tx, orgID, userID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(query, value, userID, orgID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // SetUserManager sets (or clears) an Agent's Team Leader.

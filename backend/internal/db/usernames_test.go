@@ -144,6 +144,7 @@ func TestUsernameCanBeClearedWithoutChangingEmail(t *testing.T) {
 	d := &DB{pool: pool}
 	mock.ExpectBegin()
 	mock.ExpectQuery("SELECT email FROM users WHERE id=.*AND org_id=.*FOR UPDATE").WithArgs(int64(42), int64(7)).WillReturnRows(sqlmock.NewRows([]string{"email"}).AddRow("agent@example.com"))
+	mock.ExpectQuery("SELECT action FROM superadmin_audit_events").WillReturnError(sql.ErrNoRows)
 	mock.ExpectExec("DELETE FROM account_usernames WHERE email=").WithArgs("agent@example.com").WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectExec("UPDATE users SET full_name=").WithArgs("Agent", "Agent", nil, true, int64(42), int64(7)).WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectCommit()
@@ -158,6 +159,7 @@ func TestDuplicateUsernameEditRollsBackUserChanges(t *testing.T) {
 	d := &DB{pool: pool}
 	mock.ExpectBegin()
 	mock.ExpectQuery("SELECT email FROM users WHERE id=").WithArgs(int64(42), int64(7)).WillReturnRows(sqlmock.NewRows([]string{"email"}).AddRow("agent@example.com"))
+	mock.ExpectQuery("SELECT action FROM superadmin_audit_events").WillReturnError(sql.ErrNoRows)
 	mock.ExpectExec("DELETE a FROM account_usernames").WithArgs("agent@example.com", "taken").WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectExec("INSERT INTO account_usernames").WithArgs("agent@example.com", "taken").WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectQuery("SELECT email FROM account_usernames").WithArgs("taken").WillReturnRows(sqlmock.NewRows([]string{"email"}).AddRow("other@example.com"))
@@ -174,6 +176,7 @@ func TestDeleteUserAndUsernameRollBackTogether(t *testing.T) {
 	d := &DB{pool: pool}
 	mock.ExpectBegin()
 	mock.ExpectQuery("SELECT email FROM users WHERE id=.*AND org_id=.*FOR UPDATE").WithArgs(int64(42), int64(7)).WillReturnRows(sqlmock.NewRows([]string{"email"}).AddRow("agent@example.com"))
+	mock.ExpectQuery("SELECT action FROM superadmin_audit_events").WillReturnError(sql.ErrNoRows)
 	mock.ExpectExec("DELETE FROM account_usernames WHERE email=").WithArgs("agent@example.com").WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectExec("DELETE FROM users WHERE id=.*AND org_id=").WithArgs(int64(42), int64(7)).WillReturnError(sql.ErrConnDone)
 	mock.ExpectRollback()

@@ -76,6 +76,11 @@ func (d *DB) GetOrgCreditContext(ctx context.Context, orgID int64) (*OrgCredit, 
 	return &oc, nil
 }
 
+// The no-op update locks an existing row exclusively up front. INSERT IGNORE
+// can leave concurrent transactions holding shared locks they must then upgrade.
+const lockOrCreateOrgCreditSQL = `INSERT INTO org_credits (org_id, balance_paise, rate_per_min_paise) VALUES (?, 0, ?)
+	ON DUPLICATE KEY UPDATE balance_paise = balance_paise`
+
 // AddCredits atomically adds delta paise to the balance and writes a ledger
 // row. delta must be positive for purchases / refunds (negative for deductions
 // — use DeductCallCredits for that path). reference identifies the source
@@ -92,9 +97,7 @@ func (d *DB) AddCredits(orgID int64, deltaPaise int64, txType, reference, notes 
 	defer func() { _ = tx.Rollback() }()
 
 	// Make sure the row exists at the default rate.
-	if _, err := tx.Exec(
-		`INSERT IGNORE INTO org_credits (org_id, balance_paise, rate_per_min_paise) VALUES (?, 0, ?)`,
-		orgID, DefaultRatePerMinPaise); err != nil {
+	if _, err := tx.Exec(lockOrCreateOrgCreditSQL, orgID, DefaultRatePerMinPaise); err != nil {
 		return 0, err
 	}
 
@@ -147,9 +150,7 @@ func (d *DB) SetOrgCreditMinutes(orgID int64, minutes int, reference, notes stri
 }
 
 func setOrgCreditMinutesTx(ctx context.Context, tx *sql.Tx, orgID int64, minutes int, reference, notes string) (int64, error) {
-	if _, err := tx.ExecContext(ctx,
-		`INSERT IGNORE INTO org_credits (org_id, balance_paise, rate_per_min_paise) VALUES (?, 0, ?)`,
-		orgID, DefaultRatePerMinPaise); err != nil {
+	if _, err := tx.ExecContext(ctx, lockOrCreateOrgCreditSQL, orgID, DefaultRatePerMinPaise); err != nil {
 		return 0, err
 	}
 
@@ -215,10 +216,8 @@ func (d *DB) DeductCallCredits(orgID int64, callSid string, durationS float64) (
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	// Lazy-init the org_credits row.
-	if _, err := tx.Exec(
-		`INSERT IGNORE INTO org_credits (org_id, balance_paise, rate_per_min_paise) VALUES (?, 0, ?)`,
-		orgID, DefaultRatePerMinPaise); err != nil {
+	// Lock the balance row before looking up prior charges.
+	if _, err := tx.Exec(lockOrCreateOrgCreditSQL, orgID, DefaultRatePerMinPaise); err != nil {
 		return 0, 0, err
 	}
 

@@ -69,16 +69,18 @@
 <script>
 let crmSubmitted = false;
 let accountSubmitted = false;
+let submittedContact;
 
 async function submitForm(e) {
   e.preventDefault();
-  if (accountSubmitted) return;
+  if (accountSubmitted && crmSubmitted) return;
   const btn = document.getElementById('submitBtn');
   if (btn.disabled) return;
   const status = document.getElementById('trialStatus');
   const form = document.getElementById('trialForm');
   const { first_name, last_name, phone, email } = form.elements;
-  const data = Object.fromEntries(Object.entries({ first_name, last_name, phone, email })
+  const fields = { first_name, last_name, phone, email };
+  const data = submittedContact || Object.fromEntries(Object.entries(fields)
     .map(([name, field]) => [name, field.value.trim()]));
   const payload = new FormData();
   payload.set('contact-name', `${data.first_name} ${data.last_name}`);
@@ -87,6 +89,7 @@ async function submitForm(e) {
   btn.disabled = true;
   btn.textContent = 'Submitting...';
   status.textContent = '';
+  for (const field of Object.values(fields)) field.readOnly = true;
 
   const crm = crmSubmitted ? Promise.resolve() : fetch('/trial-crm-submit', {
     method: 'POST', body: payload, signal: AbortSignal.timeout(15000),
@@ -95,7 +98,7 @@ async function submitForm(e) {
     crmSubmitted = true;
   });
 
-  const signup = fetch('https://app.callified.ai/api/public/trial-signup', {
+  const signup = accountSubmitted ? Promise.resolve() : fetch('https://app.callified.ai/api/public/trial-signup', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(data),
@@ -103,8 +106,8 @@ async function submitForm(e) {
   }).then(async res => {
     const result = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(result.error || 'Callified could not process your trial request.');
+    if (result.ok !== true) throw new TypeError('Callified did not confirm account setup.');
     accountSubmitted = true;
-    form.style.display = 'none';
     document.getElementById('formSuccess').style.display = '';
     if (result.provisioned && result.credentials) {
       document.getElementById('successTitle').textContent = 'Your account is ready!';
@@ -116,15 +119,24 @@ async function submitForm(e) {
   });
 
   const [account, lead] = await Promise.allSettled([signup, crm]);
+  if (accountSubmitted || crmSubmitted) submittedContact = data;
+  if (accountSubmitted && crmSubmitted) {
+    form.style.display = 'none';
+    return;
+  }
+  if (!submittedContact) {
+    for (const field of Object.values(fields)) field.readOnly = false;
+  }
+  btn.disabled = false;
   if (account.status === 'rejected') {
     const message = account.reason instanceof TypeError || account.reason.name === 'TimeoutError'
-      ? 'Callified could not confirm account setup. Check your email or contact support before retrying.'
+      ? 'Callified could not confirm account setup. Contact support if retrying reports that your email is already registered.'
       : account.reason.message;
     status.textContent = (crmSubmitted ? 'CRM received your request. ' : '') + message;
-    btn.disabled = false;
-    btn.textContent = 'Start Free Trial';
+    btn.textContent = crmSubmitted ? 'Retry Callified signup' : 'Retry trial request';
   } else if (lead.status === 'rejected') {
-    status.textContent = 'Callified accepted your request, but CRM receipt could not be confirmed.';
+    status.textContent = 'Your Callified signup succeeded. CRM receipt could not be confirmed.';
+    btn.textContent = 'Retry CRM submission';
   }
 }
 </script>

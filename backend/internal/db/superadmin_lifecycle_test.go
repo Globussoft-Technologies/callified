@@ -28,7 +28,7 @@ func TestBillingCreditFailureRollsBackSubscription(t *testing.T) {
 	mock.ExpectQuery("SELECT subscription_id FROM admin_subscription_owners").WithArgs(id).
 		WillReturnRows(sqlmock.NewRows([]string{"subscription_id"}).AddRow(id))
 	mock.ExpectExec("UPDATE admin_subscription_owners").WithArgs(orgID, userID, id).WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectExec("INSERT IGNORE INTO org_credits").WithArgs(orgID, DefaultRatePerMinPaise).WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectExec("INSERT INTO org_credits .*ON DUPLICATE KEY UPDATE").WithArgs(orgID, DefaultRatePerMinPaise).WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectQuery("SELECT balance_paise, COALESCE").WithArgs(DefaultRatePerMinPaise, orgID).
 		WillReturnRows(sqlmock.NewRows([]string{"balance", "rate"}).AddRow(-100, 500))
 	mock.ExpectExec("UPDATE org_credits SET balance_paise =").WithArgs(int64(5000), orgID).WillReturnResult(sqlmock.NewResult(0, 1))

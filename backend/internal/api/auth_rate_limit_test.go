@@ -1,10 +1,28 @@
 package api
 
 import (
+	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
+
+func TestBlockedLoginIPReturnsBeforeAccountLookup(t *testing.T) {
+	s := &Server{loginLimiter: newLoginRateLimiter()}
+	now := time.Now()
+	for i := 0; i < loginRateLimitMaxFailures; i++ {
+		s.loginLimiter.registerFailure("192.0.2.5", "agent@example.test", now)
+	}
+	r := httptest.NewRequest("POST", "/api/auth/login", strings.NewReader(`{"email":"another-user","password":"test-password"}`))
+	r.RemoteAddr = "192.0.2.5:1234"
+	w := httptest.NewRecorder()
+	// No DB is installed: a lookup on this path is a regression.
+	s.login(w, r)
+	if w.Code != http.StatusTooManyRequests || w.Header().Get("Retry-After") == "" {
+		t.Fatalf("expected rate-limited response, got %d: %s", w.Code, w.Body.String())
+	}
+}
 
 func TestLoginRateLimiterBlocksAfterFiveFailures(t *testing.T) {
 	limiter := newLoginRateLimiter()

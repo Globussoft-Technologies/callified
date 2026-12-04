@@ -215,6 +215,14 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.Email = strings.TrimSpace(strings.ToLower(req.Email))
+	clientIP := loginClientIP(r)
+	now := time.Now()
+	if s.loginLimiter != nil {
+		if retryAfter, blocked := s.loginLimiter.check(clientIP, "", now); blocked {
+			writeLoginRateLimitError(w, retryAfter)
+			return
+		}
+	}
 	user, err := s.db.GetUserByLogin(req.Email)
 	if err != nil {
 		s.logger.Sugar().Errorw("login: account lookup", "err", err)
@@ -225,8 +233,7 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	if user != nil {
 		req.Email = user.Email
 	}
-	clientIP := loginClientIP(r)
-	now := time.Now()
+	now = time.Now()
 	if s.loginLimiter != nil {
 		if retryAfter, blocked := s.loginLimiter.check(clientIP, req.Email, now); blocked {
 			writeLoginRateLimitError(w, retryAfter)

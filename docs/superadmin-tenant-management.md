@@ -67,6 +67,8 @@ session version with its audit event. Revoke sessions signs out an active
 admin without disabling the account. Restore access only reactivates an admin
 whose last recorded access change was a Superadmin revocation, in a
 non-suspended organization. It advances the version again.
+Tenant user management cannot re-enable, change the role of, or delete a
+Superadmin-revoked account. Restore access in Superadmin first.
 
 REST sessions and new SSE, monitor, browser agent, and receptionist simulator
 tickets are checked against the account version. Active user streams check

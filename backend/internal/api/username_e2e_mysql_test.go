@@ -262,8 +262,31 @@ func TestOptionalUsernameEndToEndMySQL(t *testing.T) {
 	code, data = request("POST", "/api/admin/organizations/2/admins/invite", direct, st)
 	srv.emailSvc = originalEmailService
 	require.Equal(t, 201, code, data)
-	login("direct.admin", 200)
+	directLogin := login("direct.admin", 200)
 	login("direct@example.invalid", 200)
+	directID := int64(directLogin["user"].(map[string]any)["id"].(float64))
+	directToken := directLogin["access_token"].(string)
+	adminPath := fmt.Sprintf("/api/admin/organizations/2/admins/%d", directID)
+	userPath := fmt.Sprintf("/api/users/%d", directID)
+	code, data = request("POST", adminPath+"/revoke-access", map[string]any{"password": password}, st)
+	require.Equal(t, 200, code, data)
+	for _, operation := range []struct {
+		method, path string
+		body         any
+	}{
+		{"POST", userPath + "/toggle-active", map[string]any{"is_active": true}},
+		{"PUT", userPath, map[string]any{"is_active": true}},
+		{"DELETE", userPath, nil},
+	} {
+		code, data = request(operation.method, operation.path, operation.body, at)
+		require.Equal(t, 403, code, data)
+	}
+	login("direct.admin", 401)
+	code, data = request("POST", adminPath+"/restore-access", map[string]any{"password": password}, st)
+	require.Equal(t, 200, code, data)
+	code, data = request("GET", "/api/auth/me", nil, directToken)
+	require.Equal(t, 401, code, data)
+	login("direct.admin", 200)
 	var pending int
 	require.NoError(t, pool.QueryRow("SELECT COUNT(*) FROM team_invites WHERE email=?", "direct@example.invalid").Scan(&pending))
 	require.Zero(t, pending)

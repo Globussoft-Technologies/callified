@@ -219,6 +219,9 @@ func (s *Server) updateUser(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := s.db.UpdateUser(id, ac.OrgID, fullName, role, managerID, isActive, req.Username); err != nil {
+		if writeRevokedTenantAdminError(w, err) {
+			return
+		}
 		if errors.Is(err, db.ErrUsernameUnavailable) {
 			writeError(w, 409, "Username is already assigned. Choose a different username.")
 			return
@@ -273,6 +276,9 @@ func (s *Server) deleteUser(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err := s.db.DeleteUser(id, ac.OrgID); err != nil {
+		if writeRevokedTenantAdminError(w, err) {
+			return
+		}
 		s.logger.Sugar().Errorw("deleteUser", "err", err)
 		writeError(w, http.StatusInternalServerError, "internal error")
 		return
@@ -327,12 +333,23 @@ func (s *Server) toggleUserActive(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if err := s.db.UpdateUserActive(id, body.IsActive); err != nil {
+	if err := s.db.UpdateUserActive(id, ac.OrgID, body.IsActive); err != nil {
+		if writeRevokedTenantAdminError(w, err) {
+			return
+		}
 		s.logger.Sugar().Errorw("toggleUserActive", "err", err)
 		writeError(w, http.StatusInternalServerError, "internal error")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"updated": true})
+}
+
+func writeRevokedTenantAdminError(w http.ResponseWriter, err error) bool {
+	if !errors.Is(err, db.ErrAdminAccessProtected) {
+		return false
+	}
+	writeError(w, http.StatusForbidden, "Only Superadmin can restore this administrator's access.")
+	return true
 }
 
 // ── POST /api/users/agent ────────────────────────────────────────────────────
@@ -478,6 +495,9 @@ func (s *Server) updateManagedAgent(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := s.db.UpdateUser(id, ac.OrgID, fullName, db.RoleAgent, target.ManagerID, isActive, req.Username); err != nil {
+		if writeRevokedTenantAdminError(w, err) {
+			return
+		}
 		if errors.Is(err, db.ErrUsernameUnavailable) {
 			writeError(w, 409, "Username is already assigned. Choose a different username.")
 			return

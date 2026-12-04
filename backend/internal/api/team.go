@@ -1004,6 +1004,9 @@ func (s *Server) updateTeamRole(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.db.UpdateUserRoleInOrg(id, ac.OrgID, role); err != nil {
+		if writeRevokedTenantAdminError(w, err) {
+			return
+		}
 		s.logger.Sugar().Errorw("updateTeamRole", "err", err)
 		writeError(w, http.StatusInternalServerError, "internal error")
 		return
@@ -1148,6 +1151,9 @@ func (s *Server) deleteTeamMember(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err := s.db.DeleteUser(id, ac.OrgID); err != nil {
+		if writeRevokedTenantAdminError(w, err) {
+			return
+		}
 		s.logger.Sugar().Errorw("deleteTeamMember", "err", err)
 		writeError(w, http.StatusInternalServerError, "internal error")
 		return

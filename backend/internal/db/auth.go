@@ -135,8 +135,8 @@ func (d *DB) DeleteUser(userID, orgID int64) error {
 		return err
 	}
 	defer tx.Rollback()
-	var email string
-	if err := tx.QueryRow(`SELECT email FROM users WHERE id=? AND org_id=? FOR UPDATE`, userID, orgID).Scan(&email); err != nil {
+	email, err := lockTenantEditableUser(tx, orgID, userID)
+	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}

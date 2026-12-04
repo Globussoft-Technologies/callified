@@ -184,6 +184,9 @@ func (s *Server) deleteExecutive(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			if err := s.db.DeleteUser(linkedUser.ID, ac.OrgID); err != nil {
+				if writeRevokedTenantAdminError(w, err) {
+					return
+				}
 				s.logger.Sugar().Errorw("deleteExecutive: delete linked user", "err", err)
 				writeError(w, http.StatusInternalServerError, "internal error")
 				return

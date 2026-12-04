@@ -28,6 +28,34 @@ func (d *DB) UserSessionValid(ctx context.Context, userID, version int64) bool {
 	return err == nil && current == version
 }
 
+// Read after locking the user row, which serializes changes with revocation and restoration.
+func tenantAdminAccessRevoked(ctx context.Context, tx *sql.Tx, orgID, userID int64) (bool, error) {
+	revoked := fmt.Sprintf("admin.access_revoked:%d", userID)
+	var lastAction string
+	err := tx.QueryRowContext(ctx, `SELECT action FROM superadmin_audit_events
+		WHERE target_org_id=? AND action IN (?,?) ORDER BY id DESC LIMIT 1`,
+		orgID, revoked, fmt.Sprintf("admin.access_restored:%d", userID)).Scan(&lastAction)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return lastAction == revoked, err
+}
+
+func lockTenantEditableUser(tx *sql.Tx, orgID, userID int64) (string, error) {
+	var email string
+	if err := tx.QueryRow(`SELECT email FROM users WHERE id=? AND org_id=? FOR UPDATE`, userID, orgID).Scan(&email); err != nil {
+		return "", err
+	}
+	revoked, err := tenantAdminAccessRevoked(context.Background(), tx, orgID, userID)
+	if err != nil {
+		return "", err
+	}
+	if revoked {
+		return "", ErrAdminAccessProtected
+	}
+	return email, nil
+}
+
 func (d *DB) ManageTenantAdminSession(ctx context.Context, orgID, userID, actorID int64, protectedEmail string, restore bool) error {
 	tx, err := d.pool.BeginTx(ctx, nil)
 	if err != nil {
@@ -62,18 +90,11 @@ func (d *DB) ManageTenantAdminSession(ctx context.Context, orgID, userID, actorI
 		if suspended {
 			return ErrOrgState
 		}
-		revoked := fmt.Sprintf("admin.access_revoked:%d", userID)
-		var lastAction string
-		err := tx.QueryRowContext(ctx, `SELECT action FROM superadmin_audit_events
-			WHERE target_org_id=? AND action IN (?,?) ORDER BY id DESC LIMIT 1`,
-			orgID, revoked, fmt.Sprintf("admin.access_restored:%d", userID)).Scan(&lastAction)
-		if errors.Is(err, sql.ErrNoRows) {
-			return ErrOrgState
-		}
+		revoked, err := tenantAdminAccessRevoked(ctx, tx, orgID, userID)
 		if err != nil {
 			return err
 		}
-		if lastAction != revoked {
+		if !revoked {
 			return ErrOrgState
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE users SET is_active=1 WHERE id=? AND org_id=?`, userID, orgID); err != nil {
