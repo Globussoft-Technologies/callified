@@ -18,16 +18,20 @@ type Retry struct {
 // CampaignAutoRetriesEnabled fails closed for missing campaigns and wrong orgs.
 func (d *DB) CampaignAutoRetriesEnabled(orgID, campaignID int64) (bool, error) {
 	var enabled bool
-	err := d.pool.QueryRow(`SELECT EXISTS(SELECT 1 FROM campaigns WHERE id=? AND org_id=? AND auto_retry_enabled=1)`, campaignID, orgID).Scan(&enabled)
+	err := d.pool.QueryRow(`SELECT EXISTS(SELECT 1 FROM campaigns WHERE id=? AND org_id=? AND auto_retry_enabled=1 AND status='active')`, campaignID, orgID).Scan(&enabled)
 	return enabled, err
 }
 
 // CreateRetry inserts a new retry record. nextAttempt is when to retry.
-func (d *DB) CreateRetry(leadID, campaignID, orgID int64, maxAttempts int, nextAttempt time.Time) (int64, error) {
+func (d *DB) CreateRetry(leadID, campaignID, orgID int64, maxAttempts int, nextAttempt time.Time, sourceCallLogID ...int64) (int64, error) {
+	if len(sourceCallLogID) != 1 || sourceCallLogID[0] <= 0 {
+		return 0, nil
+	}
 	res, err := d.pool.Exec(`
-		INSERT INTO call_retries (lead_id, campaign_id, org_id, attempts, max_attempts, status, next_attempt_at)
-		SELECT ?,?,?,0,?,'pending',? FROM campaigns WHERE id=? AND org_id=? AND auto_retry_enabled=1`,
-		leadID, nullInt64(campaignID), orgID, maxAttempts, nextAttempt, campaignID, orgID)
+		INSERT INTO call_retries (lead_id, campaign_id, org_id, attempts, max_attempts, status, next_attempt_at, source_call_log_id)
+		SELECT ?,?,?,0,?,'pending',?,? FROM campaigns WHERE id=? AND org_id=? AND auto_retry_enabled=1 AND status='active'
+ AND EXISTS (SELECT 1 FROM call_logs cl WHERE cl.id=? AND cl.org_id=? AND cl.campaign_id=? AND cl.lead_id=? AND cl.is_ai_call=1)`,
+		leadID, nullInt64(campaignID), orgID, maxAttempts, nextAttempt, sourceCallLogID[0], campaignID, orgID, sourceCallLogID[0], orgID, campaignID, leadID)
 	if err != nil {
 		return 0, err
 	}
@@ -43,8 +47,9 @@ func (d *DB) GetPendingRetries() ([]Retry, error) {
 		DATE_FORMAT(next_attempt_at,'%Y-%m-%d %H:%i:%s'),
 		DATE_FORMAT(created_at,'%Y-%m-%d %H:%i:%s')
 		FROM call_retries
-		WHERE status='pending' AND next_attempt_at <= NOW()
-		AND EXISTS (SELECT 1 FROM campaigns c WHERE c.id=call_retries.campaign_id AND c.org_id=call_retries.org_id AND c.auto_retry_enabled=1)
+		WHERE status='pending' AND dispatch_claimed=0 AND next_attempt_at <= NOW()
+ AND EXISTS (SELECT 1 FROM call_logs cl WHERE cl.id=call_retries.source_call_log_id AND cl.org_id=call_retries.org_id AND cl.campaign_id=call_retries.campaign_id AND cl.lead_id=call_retries.lead_id AND cl.is_ai_call=1)
+		AND EXISTS (SELECT 1 FROM campaigns c WHERE c.id=call_retries.campaign_id AND c.org_id=call_retries.org_id AND c.auto_retry_enabled=1 AND c.status='active')
 		ORDER BY next_attempt_at ASC`)
 	if err != nil {
 		return nil, err
@@ -169,14 +174,14 @@ func (d *DB) IncrRetryAttempt(id int64) (exhausted bool, err error) {
 	attempts++
 	if attempts >= maxAttempts {
 		_, err = d.pool.Exec(
-			`UPDATE call_retries SET attempts=?, status='exhausted' WHERE id=?`, attempts, id)
+			`UPDATE call_retries SET attempts=?, status='exhausted', dispatch_claimed=0 WHERE id=? AND status='pending' AND dispatch_claimed=1`, attempts, id)
 		return true, err
 	}
 	// Exponential backoff: 30m, 1h, 2h, ...
 	backoff := time.Duration(30<<uint(attempts-1)) * time.Minute
 	next := time.Now().Add(backoff)
 	_, err = d.pool.Exec(
-		`UPDATE call_retries SET attempts=?, next_attempt_at=? WHERE id=?`,
+		`UPDATE call_retries SET attempts=?, next_attempt_at=?, dispatch_claimed=0 WHERE id=? AND status='pending' AND dispatch_claimed=1`,
 		attempts, next, id)
 	return false, err
 }
@@ -208,4 +213,26 @@ func scanRetries(rows interface {
 		list = append(list, r)
 	}
 	return list, rows.Err()
+}
+
+// ClaimRetry atomically admits only one worker, and rechecks eligibility at dispatch.
+// Claims are deliberately not automatically expired: after a crash the provider may
+// already have accepted a call. Replaying such an ambiguous attempt could duplicate it.
+func (d *DB) ClaimRetry(id, orgID int64) (bool, error) {
+	res, err := d.pool.Exec(`UPDATE call_retries r SET dispatch_claimed=1
+ WHERE r.id=? AND r.org_id=? AND r.status='pending' AND r.dispatch_claimed=0
+ AND r.next_attempt_at <= NOW() AND COALESCE(r.attempts,0)<COALESCE(r.max_attempts,3)
+ AND EXISTS (SELECT 1 FROM campaigns c WHERE c.id=r.campaign_id AND c.org_id=r.org_id AND c.auto_retry_enabled=1 AND c.status='active')
+ AND EXISTS (SELECT 1 FROM call_logs cl WHERE cl.id=r.source_call_log_id AND cl.org_id=r.org_id AND cl.campaign_id=r.campaign_id AND cl.lead_id=r.lead_id AND cl.is_ai_call=1)`, id, orgID)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
+// ReleaseRetryClaim is only safe when no provider call was placed (e.g. no credits).
+func (d *DB) ReleaseRetryClaim(id, orgID int64) error {
+	_, err := d.pool.Exec(`UPDATE call_retries SET dispatch_claimed=0 WHERE id=? AND org_id=? AND status='pending' AND dispatch_claimed=1`, id, orgID)
+	return err
 }

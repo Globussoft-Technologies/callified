@@ -269,7 +269,7 @@ func (s *Server) twilioStatus(w http.ResponseWriter, r *http.Request) {
 				"campaign_id": cl.CampaignID,
 			})
 			s.completeRetryIfAnswered(cl.LeadID, cl.CampaignID, cl.OrgID, status)
-			s.enqueueRetryIfFailed(cl.LeadID, cl.CampaignID, cl.OrgID, status)
+			s.enqueueRetryIfFailed(cl.LeadID, cl.CampaignID, cl.OrgID, status, cl.ID)
 		}
 	}
 
@@ -290,7 +290,7 @@ func (s *Server) twilioStatus(w http.ResponseWriter, r *http.Request) {
 // Defaults: 3 max attempts, first retry 30 minutes after the failure to
 // give transient telco issues time to clear. The worker's own backoff
 // (30m → 1h → 2h) takes over from there.
-func (s *Server) enqueueRetryIfFailed(leadID, campaignID, orgID int64, status string) {
+func (s *Server) enqueueRetryIfFailed(leadID, campaignID, orgID int64, status string, sourceCallLogID int64) {
 	switch status {
 	case "failed", "no-answer", "busy", "no_answer", "cancelled":
 		// retryable — fall through
@@ -318,7 +318,7 @@ func (s *Server) enqueueRetryIfFailed(leadID, campaignID, orgID int64, status st
 		return
 	}
 	nextAttempt := time.Now().Add(30 * time.Minute)
-	retryID, err := s.db.CreateRetry(leadID, campaignID, orgID, 3, nextAttempt)
+	retryID, err := s.db.CreateRetry(leadID, campaignID, orgID, 3, nextAttempt, sourceCallLogID)
 	if err != nil {
 		s.logger.Warn("enqueueRetryIfFailed: CreateRetry",
 			zap.Int64("lead_id", leadID), zap.String("status", status), zap.Error(err))
@@ -432,7 +432,7 @@ func (s *Server) providerStatus(w http.ResponseWriter, r *http.Request, provider
 				"campaign_id": cl.CampaignID,
 			})
 			s.completeRetryIfAnswered(cl.LeadID, cl.CampaignID, cl.OrgID, status)
-			s.enqueueRetryIfFailed(cl.LeadID, cl.CampaignID, cl.OrgID, status)
+			s.enqueueRetryIfFailed(cl.LeadID, cl.CampaignID, cl.OrgID, status, cl.ID)
 
 			// For human (agent-bridged) calls, Exotel often omits RecordingUrl from
 			// the StatusCallback. Re-trigger recording polling so a server restart
@@ -543,7 +543,7 @@ func (s *Server) tataStatus(w http.ResponseWriter, r *http.Request) {
 				"campaign_id": cl.CampaignID,
 			})
 			s.completeRetryIfAnswered(cl.LeadID, cl.CampaignID, cl.OrgID, status)
-			s.enqueueRetryIfFailed(cl.LeadID, cl.CampaignID, cl.OrgID, status)
+			s.enqueueRetryIfFailed(cl.LeadID, cl.CampaignID, cl.OrgID, status, cl.ID)
 			if s.wsHandler != nil && s.wsHandler.CloseCall(callSid) {
 				s.logger.Info("tataStatus: closed active media stream for terminal status",
 					zap.String("call_sid", callSid),
