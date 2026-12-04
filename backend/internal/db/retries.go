@@ -22,20 +22,32 @@ func (d *DB) CampaignAutoRetriesEnabled(orgID, campaignID int64) (bool, error) {
 	return enabled, err
 }
 
-// CreateRetry inserts a new retry record. nextAttempt is when to retry.
+// CreateRetry enqueues a confirmed AI call. A repeated callback or a lead
+// with an existing active chain returns zero, as do ineligible campaigns.
 func (d *DB) CreateRetry(leadID, campaignID, orgID int64, maxAttempts int, nextAttempt time.Time, sourceCallLogID ...int64) (int64, error) {
 	if len(sourceCallLogID) != 1 || sourceCallLogID[0] <= 0 {
 		return 0, nil
 	}
-	res, err := d.pool.Exec(`
+	const insert = `
 		INSERT INTO call_retries (lead_id, campaign_id, org_id, attempts, max_attempts, status, next_attempt_at, source_call_log_id)
 		SELECT ?,?,?,0,?,'pending',?,? FROM campaigns WHERE id=? AND org_id=? AND auto_retry_enabled=1 AND status='active'
- AND EXISTS (SELECT 1 FROM call_logs cl WHERE cl.id=? AND cl.org_id=? AND cl.campaign_id=? AND cl.lead_id=? AND cl.is_ai_call=1)`,
-		leadID, nullInt64(campaignID), orgID, maxAttempts, nextAttempt, sourceCallLogID[0], campaignID, orgID, sourceCallLogID[0], orgID, campaignID, leadID)
-	if err != nil {
-		return 0, err
+		AND EXISTS (SELECT 1 FROM call_logs cl WHERE cl.id=? AND cl.org_id=? AND cl.campaign_id=? AND cl.lead_id=? AND cl.is_ai_call=1)`
+	const maxAttemptsToInsert = 4
+	for attempt := 1; ; attempt++ {
+		res, err := d.pool.Exec(insert, leadID, nullInt64(campaignID), orgID, maxAttempts, nextAttempt, sourceCallLogID[0],
+			campaignID, orgID, sourceCallLogID[0], orgID, campaignID, leadID)
+		switch {
+		case err == nil:
+			return res.LastInsertId()
+		case isMySQLError(err, 1062):
+			return 0, nil
+		case isMySQLError(err, 1213) && attempt < maxAttemptsToInsert:
+			// InnoDB rolled back this insert; retrying it cannot dispatch a call.
+			time.Sleep(time.Duration(attempt) * 5 * time.Millisecond)
+		default:
+			return 0, err
+		}
 	}
-	return res.LastInsertId()
 }
 
 // GetPendingRetries returns retries that are due and still pending.
@@ -184,17 +196,6 @@ func (d *DB) IncrRetryAttempt(id int64) (exhausted bool, err error) {
 		`UPDATE call_retries SET attempts=?, next_attempt_at=?, dispatch_claimed=0 WHERE id=? AND status='pending' AND dispatch_claimed=1`,
 		attempts, next, id)
 	return false, err
-}
-
-// HasPendingOrExhaustedRetry returns true if a lead already has an active retry in the campaign.
-func (d *DB) HasPendingOrExhaustedRetry(leadID, campaignID int64) (bool, error) {
-	var count int
-	err := d.pool.QueryRow(`
-		SELECT COUNT(*) FROM call_retries
-		WHERE lead_id=? AND campaign_id=? AND status IN ('pending','exhausted')`,
-		leadID, nullInt64(campaignID),
-	).Scan(&count)
-	return count > 0, err
 }
 
 func scanRetries(rows interface {

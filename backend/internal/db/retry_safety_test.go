@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/go-sql-driver/mysql"
 	"github.com/stretchr/testify/require"
 )
 
@@ -36,6 +37,24 @@ func TestRetryInsertChecksAIProvenanceAndTenant(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, rows*7, id)
 	}
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestRetryEnqueueRetriesOnlyRolledBackDeadlocks(t *testing.T) {
+	pool, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer pool.Close()
+	d := &DB{pool: pool}
+	mock.ExpectExec("INSERT INTO call_retries").WillReturnError(&mysql.MySQLError{Number: 1213})
+	mock.ExpectExec("INSERT INTO call_retries").WillReturnError(&mysql.MySQLError{Number: 1062})
+	id, err := d.CreateRetry(2, 3, 4, 3, time.Now(), 9)
+	require.NoError(t, err)
+	require.Zero(t, id, "the other callback already queued the retry")
+
+	unknown := errors.New("database connection lost")
+	mock.ExpectExec("INSERT INTO call_retries").WillReturnError(unknown)
+	_, err = d.CreateRetry(2, 3, 4, 3, time.Now(), 9)
+	require.ErrorIs(t, err, unknown)
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 

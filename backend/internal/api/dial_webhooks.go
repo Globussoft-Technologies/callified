@@ -297,24 +297,7 @@ func (s *Server) enqueueRetryIfFailed(leadID, campaignID, orgID int64, status st
 	default:
 		return
 	}
-	if leadID == 0 {
-		return
-	}
-	enabled, err := s.db.CampaignAutoRetriesEnabled(orgID, campaignID)
-	if err != nil {
-		s.logger.Warn("enqueueRetryIfFailed: retry setting lookup failed", zap.Error(err))
-		return
-	}
-	if !enabled {
-		return
-	}
-	already, err := s.db.HasPendingOrExhaustedRetry(leadID, campaignID)
-	if err != nil {
-		s.logger.Warn("enqueueRetryIfFailed: HasPendingOrExhaustedRetry",
-			zap.Int64("lead_id", leadID), zap.Error(err))
-		return
-	}
-	if already {
+	if leadID <= 0 || campaignID <= 0 || orgID <= 0 {
 		return
 	}
 	nextAttempt := time.Now().Add(30 * time.Minute)
@@ -326,7 +309,7 @@ func (s *Server) enqueueRetryIfFailed(leadID, campaignID, orgID int64, status st
 	}
 	if retryID == 0 {
 		return
-	} // Disabled between the check and insert.
+	}
 	s.logger.Info("enqueueRetryIfFailed: queued",
 		zap.Int64("lead_id", leadID), zap.Int64("campaign_id", campaignID),
 		zap.String("reason", status))
