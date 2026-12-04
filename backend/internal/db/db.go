@@ -95,6 +95,9 @@ func New(dsn string) (*DB, error) {
 	if err := d.EnsureDispositionTables(); err != nil {
 		return nil, fmt.Errorf("db.New: ensure disposition tables: %w", err)
 	}
+	if err := d.EnsureRetrySafetyColumns(); err != nil {
+		return nil, err
+	}
 	if err := d.EnsureAPIKeysTable(); err != nil {
 		return nil, fmt.Errorf("db.New: ensure API keys table: %w", err)
 	}

@@ -270,7 +270,7 @@ func (i *Initiator) Initiate(ctx context.Context, data CallData) (string, error)
 		}
 		callSid = "plivo_" + hex.EncodeToString(nonce[:])
 		pending.PlivoContextID = callSid
-		if _, err = i.db.SaveCallLog(data.LeadID, data.CampaignID, data.OrgID, data.UserID, callSid, provider, data.LeadPhone, "initiated"); err != nil {
+		if _, err = i.db.SaveCallLog(data.LeadID, data.CampaignID, data.OrgID, data.UserID, callSid, provider, data.LeadPhone, "initiated", !data.IsBridge); err != nil {
 			return "", fmt.Errorf("save Plivo call log: %w", err)
 		}
 		if err = i.store.SetPendingCall(ctx, callSid, pending); err != nil {
@@ -321,7 +321,7 @@ func (i *Initiator) Initiate(ctx context.Context, data CallData) (string, error)
 			i.store.ReleaseTataDial(ctx, pending)
 		}
 		if provider != "plivo" {
-			if _, logErr := i.db.SaveCallLog(data.LeadID, data.CampaignID, data.OrgID, data.UserID, "", provider, data.LeadPhone, "failed"); logErr != nil {
+			if _, logErr := i.db.SaveCallLog(data.LeadID, data.CampaignID, data.OrgID, data.UserID, "", provider, data.LeadPhone, "failed", !data.IsBridge); logErr != nil {
 				i.log.Warn("dial: save failed attempt", zap.Error(logErr))
 			}
 		}
@@ -346,7 +346,7 @@ func (i *Initiator) Initiate(ctx context.Context, data CallData) (string, error)
 
 		// 6. Log dial attempt in DB
 		if _, dbErr := i.db.SaveCallLog(data.LeadID, data.CampaignID, data.OrgID, data.UserID,
-			callSid, provider, data.LeadPhone, "initiated"); dbErr != nil {
+			callSid, provider, data.LeadPhone, "initiated", !data.IsBridge); dbErr != nil {
 			i.log.Warn("dial: SaveCallLog failed", zap.Error(dbErr))
 		}
 	}
