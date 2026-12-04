@@ -38,6 +38,19 @@ func (d *DB) EnsureRetrySafetyColumns() error {
 			return fmt.Errorf("retry safety schema: %w", err)
 		}
 	}
+	// Python-era schemas require retry_after even after next_attempt_at was
+	// backfilled. Let Go omit the old column without changing historical rows.
+	var requiresRetryAfter bool
+	if err := d.pool.QueryRow(`SELECT EXISTS (SELECT 1 FROM information_schema.COLUMNS
+		WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='call_retries'
+		AND COLUMN_NAME='retry_after' AND IS_NULLABLE='NO')`).Scan(&requiresRetryAfter); err != nil {
+		return fmt.Errorf("inspect legacy retry schedule: %w", err)
+	}
+	if requiresRetryAfter {
+		if _, err := d.pool.Exec(`ALTER TABLE call_retries MODIFY COLUMN retry_after DATETIME NULL DEFAULT NULL`); err != nil {
+			return fmt.Errorf("allow Go retry scheduling on legacy schema: %w", err)
+		}
+	}
 	for _, q := range []string{
 		`ALTER TABLE call_retries ADD UNIQUE KEY uq_call_retries_source (source_call_log_id)`,
 		`ALTER TABLE call_retries ADD UNIQUE KEY uq_call_retries_active_ai_chain (org_id, campaign_id, lead_id, active_ai_chain)`,

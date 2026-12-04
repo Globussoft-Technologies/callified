@@ -46,12 +46,18 @@ func TestRetrySchemaAndConcurrentEnqueueMySQL(t *testing.T) {
 			exec("CREATE TABLE call_logs (id BIGINT PRIMARY KEY, org_id BIGINT, campaign_id BIGINT, lead_id BIGINT) ENGINE=InnoDB")
 			if mode == "legacy" {
 				exec(`CREATE TABLE call_retries (id BIGINT AUTO_INCREMENT PRIMARY KEY, lead_id BIGINT, campaign_id BIGINT,
-					org_id BIGINT, attempts INT, max_attempts INT, status VARCHAR(16), next_attempt_at DATETIME,
+					org_id BIGINT, attempt_number INT DEFAULT 1, retry_after DATETIME NOT NULL,
+					attempts INT, max_attempts INT, status VARCHAR(16), next_attempt_at DATETIME,
 					created_at DATETIME DEFAULT CURRENT_TIMESTAMP) ENGINE=InnoDB`)
-				exec("INSERT INTO call_retries (lead_id,campaign_id,org_id,status,next_attempt_at) VALUES (2,3,4,'pending',NOW()),(2,3,4,'exhausted',NOW())")
+				exec("INSERT INTO call_retries (lead_id,campaign_id,org_id,status,next_attempt_at,retry_after) VALUES (2,3,4,'pending',NOW(),NOW()),(2,3,4,'exhausted',NOW(),NOW())")
 			}
 			require.NoError(t, d.EnsureRetrySafetyColumns())
 			require.NoError(t, d.EnsureRetrySafetyColumns(), "startup can safely run again")
+			if mode == "legacy" {
+				var preserved int
+				require.NoError(t, pool.QueryRow("SELECT COUNT(*) FROM call_retries WHERE retry_after IS NOT NULL AND retry_after=next_attempt_at").Scan(&preserved))
+				require.Equal(t, 2, preserved, "migration must preserve historical retry schedules")
+			}
 			exec("INSERT INTO campaigns VALUES (3,4,1,'active')")
 			exec("INSERT INTO call_logs VALUES (9,4,3,2,1),(10,4,3,2,1),(11,4,3,2,0)")
 			next := time.Now().Add(-time.Minute)

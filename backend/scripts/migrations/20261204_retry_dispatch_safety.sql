@@ -32,6 +32,10 @@ BEGIN
     ALTER TABLE call_retries ADD COLUMN dispatch_claimed TINYINT(1) NOT NULL DEFAULT 0;
     ALTER TABLE call_retries ADD COLUMN active_ai_chain TINYINT GENERATED ALWAYS AS
         (CASE WHEN source_call_log_id IS NOT NULL AND status IN ('pending','exhausted') THEN 1 ELSE NULL END) STORED;
+    IF EXISTS (SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE()
+        AND TABLE_NAME='call_retries' AND COLUMN_NAME='retry_after' AND IS_NULLABLE='NO') THEN
+        ALTER TABLE call_retries MODIFY COLUMN retry_after DATETIME NULL DEFAULT NULL;
+    END IF;
     ALTER TABLE call_retries ADD UNIQUE KEY uq_call_retries_source (source_call_log_id);
     ALTER TABLE call_retries ADD UNIQUE KEY uq_call_retries_active_ai_chain (org_id, campaign_id, lead_id, active_ai_chain);
 END//
