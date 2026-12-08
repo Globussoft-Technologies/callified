@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/url"
 	"strings"
@@ -46,18 +48,43 @@ func (s *Server) rotateTataStreamSecret(w http.ResponseWriter, r *http.Request) 
 }
 func (s *Server) tataStreamURL(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
+	clientIP := s.loginClientIP(r)
+	now := time.Now()
+	if s.tataStreamLimiter != nil {
+		if retryAfter, blocked := s.tataStreamLimiter.check(clientIP, "", now); blocked {
+			writeLoginRateLimitError(w, retryAfter)
+			return
+		}
+	}
+	rejectSecret := func() {
+		if s.tataStreamLimiter != nil {
+			s.tataStreamLimiter.registerFailure(clientIP, "", now)
+		}
+		writeError(w, 401, "invalid authentication")
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 1500*time.Millisecond)
 	defer cancel()
 	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(1500 * time.Millisecond))
 	secret := r.Header.Get("X-Callified-Secret")
 	if len(secret) != 64 {
-		writeError(w, 401, "invalid authentication")
+		rejectSecret()
+		return
+	}
+	if s.db == nil || s.store == nil {
+		writeError(w, 503, "stream service unavailable")
 		return
 	}
 	account, err := s.db.GetTataAccountByStreamSecret(ctx, tataSecretHash(secret))
-	if err != nil || account == nil {
-		writeError(w, 401, "invalid authentication")
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		writeError(w, 503, "stream service unavailable")
 		return
+	}
+	if err != nil || account == nil {
+		rejectSecret()
+		return
+	}
+	if s.tataStreamLimiter != nil {
+		s.tataStreamLimiter.reset(clientIP, "")
 	}
 	// Record possession of the current secret even when Tata's dashboard test uses sample call details.
 	if err := s.db.MarkTataStreamVerified(ctx, account.ID, account.OrgID, tataSecretHash(secret)); err != nil {
@@ -87,8 +114,19 @@ func (s *Server) resolveTataStreamURL(ctx context.Context, w http.ResponseWriter
 		writeError(w, 403, "DID does not belong to account")
 		return
 	}
+	if inbound {
+		if !s.allowOrganizationRequest(w, r, account.OrgID) {
+			return
+		}
+		credit, err := s.db.GetOrgCreditContext(ctx, account.OrgID)
+		unlimited, entitlementErr := s.db.HasUnlimitedManualCalls(ctx, account.OrgID)
+		if entitlementErr != nil || (err != nil || !credit.CanStartCall()) && !unlimited {
+			writeError(w, 503, "incoming calling credits unavailable")
+			return
+		}
+	}
 	base, err := url.Parse(s.cfg.PublicServerURL)
-	if err != nil || base.Scheme != "https" || base.Host == "" {
+	if err != nil || !validPlivoPublicURL(s.cfg.PublicServerURL) {
 		writeError(w, 503, "stream unavailable")
 		return
 	}

@@ -1,16 +1,54 @@
 import React, { useState, useEffect } from 'react';
+import { Alert, Button, ConfigProvider, Input, Modal, Space, Tabs, theme } from 'antd';
 import { useAuth } from '../contexts/AuthContext';
+import { useTheme } from '../contexts/ThemeContext';
 import { API_URL } from '../constants/api';
-import { formatLastLogin } from '../utils/dateFormat';
+import { formatDateTimeLocalInput, formatLastLogin } from '../utils/dateFormat';
 import AppIcon from '../components/common/AppIcon';
 import AppSelect from '../components/common/AppSelect';
+import SuperAdminOrganizations from './SuperAdminOrganizations';
+import SuperAdminAuditHistory from './SuperAdminAuditHistory';
+import './SubscriptionsPage.css';
+
+const PLAN_OPTIONS = [
+  { value: 'trial', label: 'Trial' },
+  { value: 'standard', label: 'Standard (AI features enabled)' },
+  { value: 'manual', label: 'Manual calls only (AI features hidden)' },
+];
+
+function subscriptionEditEmail(subscription) {
+  return subscription.owner_email || (subscription.owner_linked ? '' : subscription.admin_email);
+}
+
+function defaultSubscriptionExpiry() {
+  const date = new Date();
+  date.setDate(date.getDate() + 30);
+  return { input: formatDateTimeLocalInput(date) };
+}
 
 export default function SubscriptionsPage({ apiFetch }) {
   const { currentUser } = useAuth();
+  const { isDark } = useTheme();
+  if (!currentUser?.is_super_admin) return <h2>Access denied</h2>;
+  return <ConfigProvider theme={{ algorithm: isDark ? theme.darkAlgorithm : theme.defaultAlgorithm, token: { colorPrimary: '#6366f1', borderRadius: 8 } }}>
+  <section className="superadmin-page">
+    <h1>Superadmin</h1>
+    <Tabs defaultActiveKey="organizations" items={[
+      { key: 'organizations', label: 'Organizations', children: <SuperAdminOrganizations apiFetch={apiFetch} /> },
+      { key: 'billing', label: 'Billing', children: <SubscriptionBilling apiFetch={apiFetch} /> },
+      { key: 'audit', label: 'Audit history', children: <SuperAdminAuditHistory apiFetch={apiFetch} /> },
+    ]} />
+  </section>
+  </ConfigProvider>;
+}
+
+function SubscriptionBilling({ apiFetch }) {
+  const { currentUser } = useAuth();
   const [email, setEmail] = useState('');
-  const [expiresAt, setExpiresAt] = useState('');
+  const [expiry, setExpiry] = useState(defaultSubscriptionExpiry);
   const [plan, setPlan] = useState('standard');
-  const [minutes, setMinutes] = useState(100);
+  const [initialPlan, setInitialPlan] = useState(null);
+  const [minutes, setMinutes] = useState('');
   const [isActive, setIsActive] = useState(true);
   const [loading, setLoading] = useState(false);
   const [message, setMessage] = useState(null);
@@ -21,40 +59,63 @@ export default function SubscriptionsPage({ apiFetch }) {
   const [subscriptions, setSubscriptions] = useState([]);
   const [listLoading, setListLoading] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
+  const [page, setPage] = useState(1);
+  const [hasNext, setHasNext] = useState(false);
+  const [refresh, setRefresh] = useState(0);
+  const [ownerReview, setOwnerReview] = useState(null);
 
-  const fetchSubscriptions = async () => {
+  const formBusy = loading || lookupLoading;
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const params = new URLSearchParams({ page, search: searchQuery });
     setListLoading(true);
-    try {
-      const res = await apiFetch(`${API_URL}/admin/subscriptions`);
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to load subscriptions');
-      setSubscriptions(Array.isArray(data) ? data : []);
-    } catch (err) {
-      setError(err.message);
-    }
-    setListLoading(false);
-  };
-
-  // Default expiry to 30 days from now
-  useEffect(() => {
-    const d = new Date();
-    d.setDate(d.getDate() + 30);
-    setExpiresAt(d.toISOString().slice(0, 16));
-  }, []);
-
-  // Load all subscriptions on mount
-  useEffect(() => {
-    fetchSubscriptions();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+    apiFetch(`${API_URL}/admin/subscriptions?${params}`, { signal: controller.signal })
+      .then(async res => {
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Failed to load subscriptions');
+        if (!controller.signal.aborted) {
+          setSubscriptions(data.subscriptions);
+          setHasNext(data.has_next);
+        }
+      })
+      .catch(err => {
+        if (!controller.signal.aborted) {
+          setSubscriptions([]);
+          setHasNext(false);
+          setError(err.message);
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setListLoading(false);
+      });
+    return () => controller.abort();
+  }, [apiFetch, page, searchQuery, refresh]);
 
   const showMessage = (text, type = 'success') => {
     setMessage({ text, type });
     setTimeout(() => setMessage(null), 5000);
   };
 
+  const loadSubscription = (record) => {
+    const accountEmail = subscriptionEditEmail(record);
+    if (!accountEmail) return;
+    setEmail(accountEmail);
+    setPlan(record.plan);
+    setInitialPlan({ value: record.plan, accountEmail });
+    setMinutes('');
+    setIsActive(record.is_active);
+    setExpiry({ input: formatDateTimeLocalInput(record.expires_at), original: record.expires_at, accountEmail });
+  };
+
+  const planOptions = !initialPlan || PLAN_OPTIONS.some(option => option.value === initialPlan.value) ? PLAN_OPTIONS : [
+    { value: initialPlan.value, label: `${initialPlan.value || 'Unspecified'} (stored plan)` },
+    ...PLAN_OPTIONS,
+  ];
+
   const handleCreateOrUpdate = async (e) => {
     e.preventDefault();
+    if (formBusy) return;
     setError(null);
     setLoading(true);
     try {
@@ -63,18 +124,36 @@ export default function SubscriptionsPage({ apiFetch }) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           admin_email: email,
-          expires_at: new Date(expiresAt).toISOString(),
-          plan,
-          minutes: Number(minutes) || 0,
+          expires_at: expiry.accountEmail === email ? expiry.original : new Date(expiry.input).toISOString(),
+          ...(initialPlan?.accountEmail === email && initialPlan.value === plan ? {} : { plan }),
+          ...(plan !== 'manual' && minutes !== '' ? { minutes: Number(minutes) } : {}),
           is_active: isActive,
         }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to save subscription');
-      showMessage(`Subscription ${data.status} for ${data.admin_email} until ${new Date(data.expires_at).toLocaleDateString()} with ${data.minutes_available || 0} minutes`);
+      showMessage(`Subscription ${data.status} for ${data.admin_email} until ${new Date(data.expires_at).toLocaleDateString()} ${data.plan !== 'manual' ? `with ${data.minutes_available || 0} minutes` : 'with unlimited manual calls'}`);
+      setSubscription(record => {
+        if (!record || subscriptionEditEmail(record)?.toLowerCase() !== data.admin_email.toLowerCase()) return record;
+        // The save response does not include the lookup's ownership metadata.
+        return {
+          ...record,
+          expires_at: data.expires_at,
+          plan: data.plan,
+          is_active: data.is_active,
+          status: data.status,
+          minutes_available: data.minutes_available,
+          last_login_at: data.last_login_at ?? record.last_login_at,
+        };
+      });
       setEmail('');
-      setMinutes(100);
-      fetchSubscriptions();
+      setExpiry(defaultSubscriptionExpiry());
+      setPlan('standard');
+      setInitialPlan(null);
+      setMinutes('');
+      setIsActive(true);
+      setPage(1);
+      setRefresh(value => value + 1);
     } catch (err) {
       setError(err.message);
     }
@@ -83,6 +162,7 @@ export default function SubscriptionsPage({ apiFetch }) {
 
   const handleLookup = async (e) => {
     e.preventDefault();
+    if (formBusy) return;
     setError(null);
     setSubscription(null);
     setLookupLoading(true);
@@ -91,13 +171,8 @@ export default function SubscriptionsPage({ apiFetch }) {
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Subscription not found');
       setSubscription(data);
-      // Pre-fill form for quick edit
-      setEmail(data.admin_email);
-      setPlan(['trial', 'manual', 'standard'].includes(data.plan) ? data.plan : 'standard');
-      setMinutes(data.minutes_available || 0);
-      setIsActive(data.is_active);
-      const d = new Date(data.expires_at);
-      setExpiresAt(d.toISOString().slice(0, 16));
+      if (!subscriptionEditEmail(data)) throw new Error('The billing owner is unavailable. This subscription cannot be edited.');
+      loadSubscription(data);
     } catch (err) {
       setError(err.message);
     }
@@ -141,7 +216,7 @@ export default function SubscriptionsPage({ apiFetch }) {
   }
 
   return (
-    <div style={{ padding: '1.5rem 2rem', maxWidth: 1000, margin: '0 auto' }}>
+    <div className="superadmin-billing">
       <h1 style={{ fontSize: '1.6rem', fontWeight: 700, marginBottom: '1.5rem', color: '#111827' }}>
         <AppIcon name="shield" /> Subscription Management
       </h1>
@@ -179,8 +254,8 @@ export default function SubscriptionsPage({ apiFetch }) {
         <h2 style={{ fontSize: '1.1rem', fontWeight: 700, marginBottom: '1rem', color: '#111827' }}>
           <AppIcon name="search" /> Lookup Subscription
         </h2>
-        <form onSubmit={handleLookup} style={{ display: 'flex', gap: 12, alignItems: 'flex-end' }}>
-          <div style={{ flex: 1 }}>
+        <form onSubmit={handleLookup} className="superadmin-billing-lookup">
+          <div>
             <label style={labelStyle}>Admin Email</label>
             <input
               type="email"
@@ -193,7 +268,7 @@ export default function SubscriptionsPage({ apiFetch }) {
           </div>
           <button
             type="submit"
-            disabled={lookupLoading}
+            disabled={formBusy}
             style={{
               background: 'linear-gradient(135deg, #6366f1, #8b5cf6)',
               border: 'none',
@@ -218,10 +293,10 @@ export default function SubscriptionsPage({ apiFetch }) {
             borderRadius: 8,
             border: '1px solid #e5e7eb',
           }}>
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 12 }}>
+            <div className="superadmin-billing-overview">
               <div>
-                <span style={{ fontSize: 12, color: '#6b7280' }}>Email</span>
-                <div style={{ fontWeight: 600, fontSize: 14 }}>{subscription.admin_email}</div>
+                <span style={{ fontSize: 12, color: '#6b7280' }}>Admin Email</span>
+                <div style={{ fontWeight: 600, fontSize: 14 }}>{subscriptionEditEmail(subscription) || 'Owner unavailable'}</div>
               </div>
               <div>
                 <span style={{ fontSize: 12, color: '#6b7280' }}>Plan</span>
@@ -246,10 +321,12 @@ export default function SubscriptionsPage({ apiFetch }) {
                 <span style={{ fontSize: 12, color: '#6b7280' }}>Expires At</span>
                 <div style={{ fontWeight: 600, fontSize: 14 }}>{new Date(subscription.expires_at).toLocaleString()}</div>
               </div>
-              <div>
-                <span style={{ fontSize: 12, color: '#6b7280' }}>Minutes</span>
-                <div style={{ fontWeight: 600, fontSize: 14 }}>{subscription.minutes_available || 0}</div>
-              </div>
+              {subscription.plan !== 'manual' && (
+                <div>
+                  <span style={{ fontSize: 12, color: '#6b7280' }}>Minutes</span>
+                  <div style={{ fontWeight: 600, fontSize: 14 }}>{subscription.minutes_available || 0}</div>
+                </div>
+              )}
               <div>
                 <span style={{ fontSize: 12, color: '#6b7280' }}>Last Login</span>
                 <div style={{ fontWeight: 600, fontSize: 14 }}>{formatLastLogin(subscription.last_login_at)}</div>
@@ -265,7 +342,7 @@ export default function SubscriptionsPage({ apiFetch }) {
           <AppIcon name="edit" /> Create or Update Subscription
         </h2>
         <form onSubmit={handleCreateOrUpdate}>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(250px, 1fr))', gap: 16, marginBottom: 16 }}>
+          <div className="superadmin-billing-fields">
             <div>
               <label style={labelStyle}>Admin Email *</label>
               <input
@@ -278,35 +355,36 @@ export default function SubscriptionsPage({ apiFetch }) {
               />
             </div>
             <div>
-              <label style={labelStyle}>Expiration Date *</label>
+              <label htmlFor="billing-expiry" style={labelStyle}>Expiration Date *</label>
               <input
+                id="billing-expiry"
                 type="datetime-local"
                 required
-                value={expiresAt}
-                onChange={e => setExpiresAt(e.target.value)}
+                value={expiry.input}
+                onChange={e => setExpiry({ input: e.target.value })}
                 style={inputStyle}
               />
             </div>
             <div>
               <label style={labelStyle}>Plan</label>
-              <AppSelect value={plan} options={[
-                { value: 'trial', label: 'Trial' },
-                { value: 'standard', label: 'Standard (AI features enabled)' },
-                { value: 'manual', label: 'Manual calls only (AI features hidden)' },
-              ]} onChange={setPlan} />
+              <AppSelect aria-label="Plan" value={plan} options={planOptions} onChange={setPlan} />
             </div>
-            <div>
-              <label style={labelStyle}>Minutes</label>
-              <input
-                type="number"
-                min="0"
-                step="1"
-                value={minutes}
-                onChange={e => setMinutes(e.target.value)}
-                placeholder="100"
-                style={inputStyle}
-              />
-            </div>
+            {plan === 'manual' && <div><label style={labelStyle}>Balance</label><div>Unlimited manual calls</div></div>}
+            {plan !== 'manual' && (
+              <div>
+                <label style={labelStyle}>Set balance in minutes (optional)</label>
+                <input
+                  type="number"
+                  min="0"
+                  max="1000000"
+                  step="1"
+                  value={minutes}
+                  onChange={e => setMinutes(e.target.value)}
+                  placeholder="Leave unchanged"
+                  style={inputStyle}
+                />
+              </div>
+            )}
           </div>
 
           <div style={{ marginBottom: 16 }}>
@@ -322,7 +400,7 @@ export default function SubscriptionsPage({ apiFetch }) {
 
           <button
             type="submit"
-            disabled={loading}
+            disabled={formBusy}
             style={{
               background: 'linear-gradient(135deg, #10b981, #059669)',
               border: 'none',
@@ -345,12 +423,16 @@ export default function SubscriptionsPage({ apiFetch }) {
           All Subscriptions
         </h2>
         <div style={{ marginBottom: '1rem' }}>
-          <input
-            type="text"
-            placeholder="Search by email..."
-            value={searchQuery}
-            onChange={e => setSearchQuery(e.target.value)}
-            style={inputStyle}
+          <Input.Search
+            aria-label="Search subscriptions by email"
+            placeholder="Search by email"
+            allowClear
+            maxLength={100}
+            onSearch={value => {
+              setError(null);
+              setPage(1);
+              setSearchQuery(value.trim());
+            }}
           />
         </div>
         {listLoading ? (
@@ -360,7 +442,8 @@ export default function SubscriptionsPage({ apiFetch }) {
             <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 14 }}>
               <thead>
                 <tr style={{ borderBottom: '1px solid #e5e7eb', textAlign: 'left' }}>
-                  <th style={{ padding: '10px 8px', color: '#374151', fontWeight: 600 }}>Email</th>
+                  <th style={{ padding: '10px 8px', color: '#374151', fontWeight: 600 }}>Billing email</th>
+                  <th style={{ padding: '10px 8px', color: '#374151', fontWeight: 600 }}>Ownership</th>
                   <th style={{ padding: '10px 8px', color: '#374151', fontWeight: 600 }}>Plan</th>
                   <th style={{ padding: '10px 8px', color: '#374151', fontWeight: 600 }}>Status</th>
                   <th style={{ padding: '10px 8px', color: '#374151', fontWeight: 600 }}>Minutes</th>
@@ -371,10 +454,14 @@ export default function SubscriptionsPage({ apiFetch }) {
               </thead>
               <tbody>
                 {subscriptions
-                  .filter(s => s.admin_email.toLowerCase().includes(searchQuery.toLowerCase()))
                   .map(s => (
                     <tr key={s.admin_email} style={{ borderBottom: '1px solid #f3f4f6' }}>
-                      <td style={{ padding: '10px 8px' }}>{s.admin_email}</td>
+                      <td style={{ padding: '10px 8px' }}>{s.billing_contact_email || s.admin_email}</td>
+                      <td style={{ padding: '10px 8px' }}>
+                        {s.owner_linked
+                          ? <>Org #{s.org_id} / Admin #{s.admin_user_id}<br />{s.owner_email || 'Owner unavailable'}</>
+                          : 'Legacy / needs review'}
+                      </td>
                       <td style={{ padding: '10px 8px', textTransform: 'capitalize' }}>{s.plan}</td>
                       <td style={{ padding: '10px 8px' }}>
                         <span style={{
@@ -389,18 +476,14 @@ export default function SubscriptionsPage({ apiFetch }) {
                           {s.status}
                         </span>
                       </td>
-                      <td style={{ padding: '10px 8px' }}>{s.minutes_available || 0}</td>
+                      <td style={{ padding: '10px 8px' }}>{s.plan === 'manual' ? 'Unlimited' : (s.minutes_available || 0)}</td>
                       <td style={{ padding: '10px 8px', whiteSpace: 'nowrap' }}>{formatLastLogin(s.last_login_at)}</td>
                       <td style={{ padding: '10px 8px' }}>{new Date(s.expires_at).toLocaleString()}</td>
                       <td style={{ padding: '10px 8px' }}>
                         <button
+                          disabled={formBusy || !subscriptionEditEmail(s)}
                           onClick={() => {
-                            setEmail(s.admin_email);
-                            setPlan(['trial', 'manual', 'standard'].includes(s.plan) ? s.plan : 'standard');
-                            setMinutes(s.minutes_available || 0);
-                            setIsActive(s.is_active);
-                            const d = new Date(s.expires_at);
-                            setExpiresAt(d.toISOString().slice(0, 16));
+                            loadSubscription(s);
                             window.scrollTo({ top: 0, behavior: 'smooth' });
                           }}
                           style={{
@@ -416,12 +499,15 @@ export default function SubscriptionsPage({ apiFetch }) {
                         >
                           Edit
                         </button>
+                        {!s.owner_linked && s.id > 0 && s.org_id > 0 && s.admin_user_id > 0 && (
+                          <Button size="small" style={{ marginInlineStart: 8 }} onClick={() => setOwnerReview(s)}>Link owner</Button>
+                        )}
                       </td>
                     </tr>
                   ))}
-                {subscriptions.filter(s => s.admin_email.toLowerCase().includes(searchQuery.toLowerCase())).length === 0 && (
+                {subscriptions.length === 0 && (
                   <tr>
-                    <td colSpan={7} style={{ padding: '20px 8px', textAlign: 'center', color: '#6b7280' }}>
+                    <td colSpan={8} style={{ padding: '20px 8px', textAlign: 'center', color: '#6b7280' }}>
                       {searchQuery ? 'No subscriptions match your search.' : 'No subscriptions found.'}
                     </td>
                   </tr>
@@ -432,6 +518,14 @@ export default function SubscriptionsPage({ apiFetch }) {
         )}
       </div>
 
+      <Space style={{ marginBottom: '1rem' }}>
+        <Button disabled={listLoading || page === 1} onClick={() => setPage(value => value - 1)}>Previous</Button>
+        <span>Page {page}</span>
+        <Button disabled={listLoading || !hasNext} onClick={() => setPage(value => value + 1)}>Next</Button>
+      </Space>
+
+      {ownerReview && <BillingOwnerReview subscription={ownerReview} apiFetch={apiFetch}
+        onClose={() => setOwnerReview(null)} onSaved={() => { setOwnerReview(null); setRefresh(n => n + 1); }} />}
       {/* Instructions */}
       <div style={{ ...cardStyle, background: '#f9fafb' }}>
         <h3 style={{ fontSize: '1rem', fontWeight: 700, marginBottom: 8, color: '#111827' }}>How it works</h3>
@@ -445,4 +539,37 @@ export default function SubscriptionsPage({ apiFetch }) {
       </div>
     </div>
   );
+}
+
+function BillingOwnerReview({ subscription, apiFetch, onClose, onSaved }) {
+  const [password, setPassword] = useState('');
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  async function linkOwner() {
+    setBusy(true);
+    setError('');
+    try {
+      const res = await apiFetch(`${API_URL}/admin/subscriptions/${subscription.id}/reconcile`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password, org_id: subscription.org_id, admin_user_id: subscription.admin_user_id }),
+      });
+      const result = await res.json();
+      if (!res.ok) throw Error(result.error || 'Could not link billing owner.');
+      onSaved();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setPassword('');
+      setBusy(false);
+    }
+  }
+  return <Modal open title="Link billing owner" onCancel={busy ? undefined : onClose} onOk={linkOwner}
+    okText="Confirm owner" confirmLoading={busy} okButtonProps={{ disabled: !password }} cancelButtonProps={{ disabled: busy }}>
+    <Space direction="vertical" style={{ display: 'flex' }}>
+      {error && <Alert type="error" message={error} showIcon />}
+      <p>Subscription #{subscription.id}: {subscription.owner_email || subscription.admin_email} (admin #{subscription.admin_user_id}, organization #{subscription.org_id})</p>
+      <Input.Password aria-label="Your current password" placeholder="Your current password" autoComplete="current-password"
+        value={password} disabled={busy} onChange={e => setPassword(e.target.value)} />
+    </Space>
+  </Modal>;
 }

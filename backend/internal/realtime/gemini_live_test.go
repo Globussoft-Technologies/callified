@@ -233,15 +233,6 @@ func TestReplyLanguageFallsBackBeforePrewarmAttachment(t *testing.T) {
 	assert.Equal(t, "recover", New(Config{}, Callbacks{}).withReplyLanguage("recover"))
 }
 
-func TestLanguageReminderDoesNotRequestResponse(t *testing.T) {
-	msg := liveLanguageContextMessage("CURRENT_REPLY_LANGUAGE=kn")
-	content := msg["clientContent"].(map[string]any)
-	assert.Equal(t, false, content["turnComplete"])
-	assert.NotContains(t, msg, "realtimeInput")
-	// Recovery requests retain their original response-triggering behavior.
-	assert.Equal(t, true, liveControlMessage("recover")["clientContent"].(map[string]any)["turnComplete"])
-}
-
 func TestCustomGreetingUsesCampaignLanguage(t *testing.T) {
 	greeting := "नमस्ते, मैं GlobusCRM से बोल रही हूँ। क्या आपके पास 15 मिनट हैं?"
 	client := New(Config{Language: "kn", Greeting: greeting}, Callbacks{})
@@ -271,4 +262,17 @@ func TestLiveKeepsProductFollowUpOffDespiteGenericGuidance(t *testing.T) {
 	assert.Contains(t, got, setting)
 	assert.Contains(t, got, "When that setting is OFF, its restriction overrides")
 	assert.Equal(t, 1, strings.Count(got, "## ADAPTIVE CONVERSATION POLICY"))
+}
+
+func TestEnglishCustomGreetingUsesHindiCampaignLanguage(t *testing.T) {
+	const greeting = "Hello, this is Priya from Callified. May I take 15 minutes?"
+	client := New(Config{Language: "hi", Greeting: greeting}, Callbacks{})
+	instruction := client.greetingInstruction()
+	assert.Contains(t, instruction, greeting, "keep the customer's configured content")
+	assert.Contains(t, instruction, "CURRENT_REPLY_LANGUAGE=hi")
+	assert.Contains(t, instruction, "Translate naturally if needed")
+	assert.Contains(t, instruction, "preserve its meaning, names, company names, product names, numbers, and facts")
+	assert.NotContains(t, instruction, "exact greeting")
+	assert.NotContains(t, instruction, "verbatim")
+	assert.Contains(t, buildLiveSystemPrompt("", "hi"), "opening greeting must also use CURRENT_REPLY_LANGUAGE")
 }

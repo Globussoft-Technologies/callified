@@ -2,107 +2,85 @@ package api
 
 import (
 	"encoding/json"
-	"sort"
 	"strings"
-
-	"golang.org/x/net/html"
 )
 
-// Only public content fields are eligible; application state can also contain
-// account details, telemetry, translations, CSS and large inline image data.
-func extractCatalogueJSON(raw string) string {
-	if len(raw) > maxWebsitePageBytes {
-		return ""
+// Quicksell storefronts render their published page from amalgam-json. Decode
+// only presentation fields: never send visitor identities, tracking settings,
+// inventory internals, executable scripts, or the full hydration blob to AI.
+func catalogueWebsiteText(raw string) string {
+	type item struct {
+		Name        string          `json:"name"`
+		Title       string          `json:"title"`
+		Description string          `json:"description"`
+		Hidden      bool            `json:"isHidden"`
+		Draft       bool            `json:"draft"`
+		Deleted     json.RawMessage `json:"timestamp_deleted"`
 	}
-	var state map[string]any
-	if json.Unmarshal([]byte(raw), &state) != nil {
+	var state struct {
+		CompanyName string `json:"companyName"`
+		CustomPage  struct {
+			Published bool   `json:"isPublished"`
+			Title     string `json:"title"`
+			Sections  []struct {
+				Title  string            `json:"title"`
+				Hidden bool              `json:"isHidden"`
+				Data   []json.RawMessage `json:"data"`
+			} `json:"sections"`
+			Catalogues []item `json:"catalogues"`
+			Products   []item `json:"products"`
+		} `json:"customPage"`
+	}
+	if len(raw) > maxWebsitePageBytes || json.Unmarshal([]byte(raw), &state) != nil || !state.CustomPage.Published {
 		return ""
 	}
 	var out strings.Builder
-	nodes := 0
-	appendText := func(s string) {
-		s = strings.Join(strings.Fields(s), " ")
-		if s == "" || strings.Contains(s, "{{") || strings.HasPrefix(s, "data:") || out.Len() >= 12000 {
-			return
-		}
-		out.WriteString(limitWebsiteText(s, 12000-out.Len()))
-		out.WriteByte('\n')
-	}
-	var walk func(any, int)
-	walk = func(value any, depth int) {
-		nodes++
-		if depth > 20 || nodes > 10000 || out.Len() >= 12000 {
-			return
-		}
-		switch v := value.(type) {
-		case []any:
-			for _, item := range v {
-				walk(item, depth+1)
-			}
-		case map[string]any:
-			if hidden, _ := v["isHidden"].(bool); hidden {
-				return
-			}
-			if deleted := v["dateDeleted"]; deleted != nil {
-				return
-			}
-			keys := make([]string, 0, len(v))
-			for k := range v {
-				keys = append(keys, k)
-			}
-			sort.Strings(keys)
-			for _, k := range keys {
-				switch k {
-				case "title", "name", "description", "subtitle", "companyName", "companyAddress", "currencyCode", "price", "sku":
-					if s, ok := v[k].(string); ok {
-						appendText(k + ": " + s)
-					}
-					if n, ok := v[k].(float64); ok {
-						b, _ := json.Marshal(n)
-						appendText(k + ": " + string(b))
-					}
-				case "sections", "data", "menuItems", "products", "catalogues", "categories":
-					walk(v[k], depth+1)
-				case "html":
-					if s, ok := v[k].(string); ok {
-						// Extract text only. Never execute scripts or recursively parse embedded state.
-						root, err := html.Parse(strings.NewReader(s))
-						if err != nil {
-							continue
-						}
-						var text func(*html.Node)
-						text = func(n *html.Node) {
-							if n.Type == html.ElementNode {
-								switch n.Data {
-								case "script", "style", "noscript", "iframe", "svg":
-									return
-								}
-								for _, a := range n.Attr {
-									if a.Key == "hidden" || a.Key == "aria-hidden" && a.Val == "true" {
-										return
-									}
-								}
-							}
-							if n.Type == html.TextNode {
-								appendText(n.Data)
-							}
-							for c := n.FirstChild; c != nil; c = c.NextSibling {
-								text(c)
-							}
-						}
-						text(root)
-					}
-				}
-			}
+	appendText := func(text string) {
+		if remaining := 12000 - out.Len() - 1; remaining > 0 {
+			out.WriteString(limitWebsiteText(strings.TrimSpace(text), remaining))
+			out.WriteByte('\n')
 		}
 	}
-	for _, k := range []string{"companyName", "companyAddress", "currencyCode"} {
-		if s, ok := state[k].(string); ok {
-			appendText(k + ": " + s)
+	appendText(state.CompanyName)
+	appendText(state.CustomPage.Title)
+	for i, section := range state.CustomPage.Sections {
+		if i >= 20 || out.Len() >= 12000 {
+			break
+		}
+		if section.Hidden {
+			continue
+		}
+		appendText(section.Title)
+		for _, rawBlock := range section.Data {
+			if out.Len() >= 12000 {
+				break
+			}
+			// Catalogue/product sections contain IDs; HTML sections contain
+			// objects. Ignore references rather than rejecting the whole page.
+			var block struct {
+				HTML string `json:"html"`
+			}
+			if json.Unmarshal(rawBlock, &block) != nil {
+				continue
+			}
+			appendText(domWebsiteTextContent(block.HTML, false))
 		}
 	}
-	for _, k := range []string{"menuItems", "customPage", "products", "catalogues"} {
-		walk(state[k], 0)
+	appendItems := func(items []item) {
+		for i, entry := range items {
+			if i >= 200 || out.Len() >= 12000 {
+				break
+			}
+			deleted := strings.TrimSpace(string(entry.Deleted))
+			if entry.Hidden || entry.Draft || (deleted != "" && deleted != "null" && deleted != "0" && deleted != `""`) {
+				continue
+			}
+			appendText(entry.Title)
+			appendText(entry.Name)
+			appendText(domWebsiteTextContent(entry.Description, false))
+		}
 	}
-	return "\n" + limitWebsiteText(out.String(), 12000)
+	appendItems(state.CustomPage.Catalogues)
+	appendItems(state.CustomPage.Products)
+	return strings.TrimSpace(out.String())
 }

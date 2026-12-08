@@ -7,9 +7,11 @@ import CampaignOverview from '../campaigns/CampaignOverview';
 import { CAMPAIGN_TEMPLATES } from '../../constants/campaignTemplates';
 import AppIcon from '../common/AppIcon';
 import { useAuth } from '../../contexts/AuthContext';
+import { geminiCampaignVoice } from '../../utils/campaignVoice';
 import { normalizePhone } from '../../utils/phone';
 import { isAdmin } from '../../utils/roles';
 import { useTheme } from '../../contexts/ThemeContext';
+import useLeadStatusRefresh from '../../hooks/useLeadStatusRefresh';
 
 export default function CampaignsTab({
   campaigns, fetchCampaigns, orgProducts,
@@ -30,6 +32,7 @@ export default function CampaignsTab({
   const [autoOpened, setAutoOpened] = useState(false);
   const [selectedCampaign, setSelectedCampaign] = useState(null);
   const [campaignLeads, setCampaignLeads] = useState([]);
+  useLeadStatusRefresh(setCampaignLeads, apiFetch, API_URL, selectedCampaign?.id);
   const [campaignLeadsTotal, setCampaignLeadsTotal] = useState(0);
   const [callLog, setCallLog] = useState([]);
   const [detailTab, setDetailTab] = useState('leads'); // 'leads' or 'calllog'
@@ -38,7 +41,7 @@ export default function CampaignsTab({
   const [editLead, setEditLead] = useState(null);
   const [editForm, setEditForm] = useState({ first_name: '', last_name: '', phone: '', company: '', source: '', executive_id: 0 });
   const [editErrors, setEditErrors] = useState({});
-  const [createForm, setCreateForm] = useState({ name: '', product_id: '', lead_source: '', channel: 'voice', exotel_account_id: '', executive_ids: [] });
+  const [createForm, setCreateForm] = useState({ auto_retry_enabled: false, name: '', product_id: '', lead_source: '', channel: 'voice', exotel_account_id: '', executive_ids: [] });
   const [orgExotelAccounts, setOrgExotelAccounts] = useState([]);
   const [executives, setExecutives] = useState([]);
   const [agents, setAgents] = useState([]);
@@ -53,7 +56,7 @@ export default function CampaignsTab({
   const [csvImportResult, setCsvImportResult] = useState(null);
   const [liveEvents, setLiveEvents] = useState([]);
   const [showEditCampaignModal, setShowEditCampaignModal] = useState(false);
-  const [editCampaignForm, setEditCampaignForm] = useState({ name: '', status: 'active', product_id: '', lead_source: '', executive_ids: [] });
+  const [editCampaignForm, setEditCampaignForm] = useState({ auto_retry_enabled: false, name: '', status: 'active', product_id: '', lead_source: '', executive_ids: [] });
   const [deleting, setDeleting] = useState(false);
   const [selectedTemplate, setSelectedTemplate] = useState(null);
   const [createError, setCreateError] = useState('');
@@ -194,8 +197,8 @@ export default function CampaignsTab({
       params.set('limit', String(opts.limit || 100));
       if (opts.search) params.set('search', opts.search);
       if (opts.executiveIds?.length) params.set('executive_ids', opts.executiveIds.join(','));
-      if (opts.scheduledFrom) params.set('scheduled_from', opts.scheduledFrom);
-      if (opts.scheduledTo) params.set('scheduled_to', opts.scheduledTo);
+      if (opts.calledFrom) params.set('from', opts.calledFrom);
+      if (opts.calledTo) params.set('to', opts.calledTo);
       const res = await apiFetch(`${API_URL}/campaigns/${campaignId}/leads?${params.toString()}`);
       if (!res.ok) { setCampaignLeads([]); setCampaignLeadsTotal(0); return; }
       const data = await res.json();
@@ -248,12 +251,13 @@ export default function CampaignsTab({
     if (!selectedCampaign) return;
     setCampVoiceSaveStatus('saving');
     try {
+      const settings = geminiCampaignVoice(campVoice);
       const res = await apiFetch(`${API_URL}/campaigns/${selectedCampaign.id}/voice-settings`, {
         method: 'PUT', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          tts_provider: campVoice.tts_provider,
-          tts_voice_id: campVoice.tts_voice_id,
-          tts_language: campVoice.tts_language,
+          tts_provider: settings.tts_provider,
+          tts_voice_id: settings.tts_voice_id,
+          tts_language: settings.tts_language,
           max_call_duration_seconds: Number(campVoice.max_call_duration_seconds || 0),
         })
       });
@@ -262,6 +266,7 @@ export default function CampaignsTab({
         setTimeout(() => setCampVoiceSaveStatus(''), 3000);
         return;
       }
+      setCampVoice(settings);
       setCampVoiceSaveStatus('saved');
       setTimeout(() => setCampVoiceSaveStatus(''), 2000);
     } catch { setCampVoiceSaveStatus('error');
@@ -364,6 +369,7 @@ export default function CampaignsTab({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           name: createForm.name.trim(),
+          auto_retry_enabled: Boolean(createForm.auto_retry_enabled),
           product_id: createForm.product_id ? parseInt(createForm.product_id) : null,
           lead_source: createForm.lead_source || null,
           channel: createForm.channel || 'voice',
@@ -405,7 +411,7 @@ export default function CampaignsTab({
         }
       }
 
-      setCreateForm({ name: '', product_id: '', lead_source: '', channel: 'voice', exotel_account_id: '', executive_ids: [] });
+      setCreateForm({ auto_retry_enabled: false, name: '', product_id: '', lead_source: '', channel: 'voice', exotel_account_id: '', executive_ids: [] });
       setSelectedTemplate(null);
       setCreateError('');
       setShowCreateModal(false);
@@ -446,6 +452,7 @@ export default function CampaignsTab({
       product_id: c.product_id || '',
       lead_source: c.lead_source || '',
       channel: c.channel || 'voice',
+      auto_retry_enabled: Boolean(c.auto_retry_enabled),
       executive_ids: (c.executive_ids || []).map(id => String(id))
     });
     setEditCampaignError('');
@@ -457,7 +464,7 @@ export default function CampaignsTab({
     if (!editCampaignForm.name.trim()) { setEditCampaignError('Campaign name is required.'); return; }
     setLoading(true);
     try {
-      await apiFetch(`${API_URL}/campaigns/${editCampaignForm.id}`, {
+      const response = await apiFetch(`${API_URL}/campaigns/${editCampaignForm.id}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -465,9 +472,11 @@ export default function CampaignsTab({
           status: editCampaignForm.status || 'active',
           product_id: editCampaignForm.product_id ? parseInt(editCampaignForm.product_id) : null,
           lead_source: editCampaignForm.lead_source || null,
-          channel: editCampaignForm.channel || 'voice'
+          channel: editCampaignForm.channel || 'voice',
+          auto_retry_enabled: Boolean(editCampaignForm.auto_retry_enabled)
         })
       });
+      if (!response.ok) { const body = await response.json().catch(() => ({})); throw new Error(body.error || 'Failed to update campaign'); }
       setShowEditCampaignModal(false);
       fetchCampaigns();
       if (selectedCampaign?.id === editCampaignForm.id) {
@@ -477,7 +486,8 @@ export default function CampaignsTab({
           status: editCampaignForm.status || 'active',
           product_id: editCampaignForm.product_id ? parseInt(editCampaignForm.product_id) : prev.product_id,
           lead_source: editCampaignForm.lead_source || null,
-          channel: editCampaignForm.channel || 'voice'
+          channel: editCampaignForm.channel || 'voice',
+          auto_retry_enabled: Boolean(editCampaignForm.auto_retry_enabled)
         }));
       }
       toast('Campaign updated');
@@ -646,7 +656,7 @@ export default function CampaignsTab({
         return;
       }
       const data = await res.json().catch(() => ({}));
-      const errMsg = data.error || data.message || '';
+      const errMsg = res.status === 403 ? 'You do not have permission to edit this lead. Please ask your admin.' : data.error || data.message || '';
       if (data.fields) {
         setEditErrors(data.fields);
         toast(errMsg || 'validation failed');

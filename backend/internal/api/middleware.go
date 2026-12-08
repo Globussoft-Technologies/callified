@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
+	"github.com/globussoft/callified-backend/internal/db"
 	"github.com/golang-jwt/jwt/v5"
 )
 
@@ -15,10 +17,11 @@ type ctxKey struct{}
 
 // AuthClaims holds the fields extracted from a validated JWT.
 type AuthClaims struct {
-	Email  string
-	OrgID  int64
-	Role   string
-	UserID int64
+	Email          string
+	OrgID          int64
+	Role           string
+	UserID         int64
+	SessionVersion int64
 }
 
 // jwtClaims maps the Python-issued JWT payload.
@@ -30,10 +33,17 @@ type AuthClaims struct {
 // downgraded into a query-string ticket. (issue #80)
 type jwtClaims struct {
 	jwt.RegisteredClaims
-	OrgID int64 `json:"org_id"`
+	OrgID          int64 `json:"org_id"`
+	UserID         int64 `json:"user_id,omitempty"`
+	SessionVersion int64 `json:"session_version,omitempty"`
 
 	Role string `json:"role"`
 	Kind string `json:"kind,omitempty"`
+}
+
+func (c *jwtClaims) matchesUser(user *db.User) bool {
+	return user != nil && user.IsActive && user.OrgID == c.OrgID &&
+		(c.UserID == 0 || c.UserID == user.ID) && c.SessionVersion == user.SessionVersion
 }
 
 // requireAuth is middleware that validates the Bearer JWT and injects AuthClaims into context.
@@ -60,32 +70,44 @@ func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 		// SSE tickets are short-lived query-string tokens; they must never be
 		// accepted as session Bearer tokens. Rejecting them here prevents a
 		// leaked ?ticket=... from being replayed against the REST API.
-		if claims.Kind == "sse" {
+		if claims.Kind != "" || claims.Subject == "" {
 			writeError(w, http.StatusUnauthorized, "invalid or expired token")
 			return
 		}
 
 		// Re-validate the user record: disabled/deleted accounts must lose API
 		// access immediately, not when their 30-day JWT expires.
-		var userID int64
-		if s.db != nil && claims.Subject != "" {
-			if u, err := s.db.GetUserByEmail(claims.Subject); err != nil || u == nil || !u.IsActive {
+		ac := AuthClaims{Email: claims.Subject, OrgID: claims.OrgID, Role: claims.Role, UserID: claims.UserID, SessionVersion: claims.SessionVersion}
+		if s.db != nil {
+			if u, err := s.db.GetUserByEmail(claims.Subject); err != nil || !claims.matchesUser(u) {
 				writeError(w, http.StatusUnauthorized, "account disabled")
 				return
-			} else if u != nil {
-				userID = u.ID
+			} else {
+				ac.UserID, ac.Role = u.ID, u.Role
 			}
 		}
-
-		ac := AuthClaims{
-			Email:  claims.Subject, // Python sets sub = email
-			OrgID:  claims.OrgID,
-			Role:   claims.Role,
-			UserID: userID,
+		if !s.allowOrganizationRequest(w, r, claims.OrgID) {
+			return
 		}
 		ctx := context.WithValue(r.Context(), ctxKey{}, ac)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	}
+}
+
+func (s *Server) allowOrganizationRequest(w http.ResponseWriter, r *http.Request, orgID int64) bool {
+	if s.db == nil || orgID <= 0 {
+		return true
+	}
+	suspended, err := s.db.IsOrganizationSuspended(r.Context(), orgID)
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "organization status unavailable")
+		return false
+	}
+	if suspended {
+		writeError(w, http.StatusForbidden, "organization suspended")
+		return false
+	}
+	return true
 }
 
 func authToken(r *http.Request) (string, error) {
@@ -222,6 +244,9 @@ func (s *Server) requireAPIKeyOrAuth(next http.HandlerFunc) http.HandlerFunc {
 				writeError(w, http.StatusForbidden, "API key has been revoked")
 				return
 			}
+			if !s.allowOrganizationRequest(w, r, k.OrgID) {
+				return
+			}
 			// Fire-and-forget last_used_at bump; a write failure must not
 			// reject an otherwise valid request.
 			go func(id int64) { _ = s.db.TouchAPIKey(id) }(k.ID)
@@ -263,8 +288,40 @@ func (s *Server) requireSSETicket(next http.HandlerFunc) http.HandlerFunc {
 			writeError(w, http.StatusUnauthorized, "invalid or expired ticket")
 			return
 		}
-		ac := AuthClaims{Email: claims.Subject, OrgID: claims.OrgID, Role: claims.Role}
-		ctx := context.WithValue(r.Context(), ctxKey{}, ac)
-		next.ServeHTTP(w, r.WithContext(ctx))
+		if !s.allowOrganizationRequest(w, r, claims.OrgID) {
+			return
+		}
+		ac := AuthClaims{Email: claims.Subject, OrgID: claims.OrgID, Role: claims.Role, UserID: claims.UserID, SessionVersion: claims.SessionVersion}
+		ctx, cancel := context.WithCancel(r.Context())
+		defer cancel()
+		if s.db != nil {
+			user, err := s.db.GetUserByEmail(claims.Subject)
+			if err != nil || !claims.matchesUser(user) {
+				writeError(w, http.StatusUnauthorized, "invalid or revoked ticket")
+				return
+			}
+			ac.UserID, ac.Role = user.ID, user.Role
+			go func() {
+				ticker := time.NewTicker(10 * time.Second)
+				defer ticker.Stop()
+				for {
+					select {
+					case <-ctx.Done():
+						return
+					case <-ticker.C:
+						if !s.db.UserSessionValid(ctx, ac.UserID, ac.SessionVersion) {
+							cancel()
+							return
+						}
+						suspended, err := s.db.IsOrganizationSuspended(ctx, ac.OrgID)
+						if err != nil || suspended {
+							cancel()
+							return
+						}
+					}
+				}
+			}()
+		}
+		next.ServeHTTP(w, r.WithContext(context.WithValue(ctx, ctxKey{}, ac)))
 	}
 }

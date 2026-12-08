@@ -22,6 +22,18 @@ func TestTataDynamicEndpointRejectsNoSecretBeforeDatabase(t *testing.T) {
 	s.tataStreamURL(w, httptest.NewRequest("POST", "/webhook/tata/stream-url", nil))
 	require.Equal(t, 401, w.Code)
 }
+
+func TestTataDynamicEndpointRateLimitsInvalidSecrets(t *testing.T) {
+	s := &Server{tataStreamLimiter: newLoginRateLimiter()}
+	for i := 0; i < 5; i++ {
+		w := httptest.NewRecorder()
+		s.tataStreamURL(w, httptest.NewRequest("POST", "/webhook/tata/stream-url", nil))
+		require.Equal(t, 401, w.Code)
+	}
+	w := httptest.NewRecorder()
+	s.tataStreamURL(w, httptest.NewRequest("POST", "/webhook/tata/stream-url", nil))
+	require.Equal(t, 429, w.Code)
+}
 func TestTataSecretHashAndNumberValidation(t *testing.T) {
 	require.Len(t, tataSecretHash("secret"), 64)
 	require.NotEqual(t, "secret", tataSecretHash("secret"))

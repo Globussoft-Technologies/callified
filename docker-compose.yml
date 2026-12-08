@@ -138,6 +138,7 @@ services:
       MYSQL_HOST:       mysql
       RECORDINGS_DIR:   "/recordings"
       RAG_SERVICE_URL:  "http://rag-service:8002"
+      LOGIN_TRUST_PRIVATE_PROXY: "true" # Nginx is on the private Compose network
     volumes:
       - recordings:/recordings
     ports:

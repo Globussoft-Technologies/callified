@@ -1,0 +1,46 @@
+.superadmin-page {
+  padding: 1.5rem clamp(12px, 4vw, 32px);
+  min-width: 0;
+}
+
+.superadmin-billing {
+  width: 100%;
+  max-width: 1000px;
+  margin-inline: auto;
+  overflow-wrap: anywhere;
+}
+
+.superadmin-billing-lookup {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 12px;
+  align-items: end;
+}
+
+.superadmin-billing-overview,
+.superadmin-billing-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr));
+  gap: 12px;
+}
+
+.superadmin-billing-fields {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 250px), 1fr));
+  gap: 16px;
+  margin-bottom: 16px;
+}
+
+.superadmin-billing-fields > div,
+.superadmin-billing input {
+  min-width: 0;
+}
+
+@media (max-width: 480px) {
+  .superadmin-billing-lookup {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .superadmin-billing-lookup > button {
+    justify-self: start;
+  }
+}

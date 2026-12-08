@@ -39,19 +39,21 @@ var upgrader = websocket.Upgrader{
 
 // Handler serves the /media-stream and /ws/sandbox WebSocket endpoints.
 type Handler struct {
-	cfg               *config.Config
-	promptBuilder     *prompt.Builder    // Phase 3C: replaces gRPC InitializeCall
-	recordingSvc      *recording.Service // Phase 4: replaces gRPC FinalizeCall
-	store             *rstore.Store
-	db                *db.DB          // for lead lookups when Redis pending-call info is sparse
-	provider          *llm.Provider   // Phase 0: native Go LLM
-	ragClient         *rag.Client     // product knowledge lookup for Gemini Live
-	initiator         *dial.Initiator // optional: used to hang up bridge calls from browser
-	ttsKeys           map[string]string
-	log               *zap.Logger
-	sessions          sync.Map // stream_sid → *CallSession (for monitor WebSocket)
-	sessionsByCallSid sync.Map // call_sid → *CallSession (for monitor lookup during dial flow before stream_sid arrives)
-	preparedLive      sync.Map // Tata call_sid → *preparedGeminiCall while ringing
+	cfg                   *config.Config
+	promptBuilder         *prompt.Builder    // Phase 3C: replaces gRPC InitializeCall
+	recordingSvc          *recording.Service // Phase 4: replaces gRPC FinalizeCall
+	store                 *rstore.Store
+	db                    *db.DB // for lead lookups when Redis pending-call info is sparse
+	organizationSuspended func(context.Context, int64) (bool, error)
+	provider              *llm.Provider   // Phase 0: native Go LLM
+	ragClient             *rag.Client     // product knowledge lookup for Gemini Live
+	initiator             *dial.Initiator // optional: used to hang up bridge calls from browser
+	ttsKeys               map[string]string
+	log                   *zap.Logger
+	sessions              sync.Map // stream_sid → *CallSession (for monitor WebSocket)
+	sessionsByCallSid     sync.Map // call_sid → *CallSession (for monitor lookup during dial flow before stream_sid arrives)
+	plivoStreams          sync.Map // carrier UUID → claim preventing duplicate media sessions
+	preparedLive          sync.Map // Tata call_sid → *preparedGeminiCall while ringing
 }
 
 // SetInitiator wires the dial initiator after main has constructed it.
@@ -72,17 +74,22 @@ func New(
 	log *zap.Logger,
 ) *Handler {
 	var provider *llm.Provider
+	var organizationSuspended func(context.Context, int64) (bool, error)
+	if database != nil {
+		organizationSuspended = database.IsOrganizationSuspended
+	}
 	if cfg.GeminiAPIKey != "" || cfg.GroqAPIKey != "" {
 		provider = llm.NewProvider(cfg, log)
 	}
 	return &Handler{
-		cfg:           cfg,
-		promptBuilder: promptBuilder,
-		recordingSvc:  recordingSvc,
-		store:         store,
-		db:            database,
-		provider:      provider,
-		ragClient:     rag.New(cfg.RAGServiceURL, log),
+		cfg:                   cfg,
+		promptBuilder:         promptBuilder,
+		recordingSvc:          recordingSvc,
+		store:                 store,
+		db:                    database,
+		organizationSuspended: organizationSuspended,
+		provider:              provider,
+		ragClient:             rag.New(cfg.RAGServiceURL, log),
 		ttsKeys: map[string]string{
 			"elevenlabs": cfg.ElevenLabsAPIKey,
 			"sarvam":     cfg.SarvamAPIKey,
@@ -101,7 +108,22 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// previously upgrade the WS, fail tts.New() with a buried log warning, and
 	// the sandbox would record audio with no TTS coming back.
 	q := r.URL.Query()
+	if q.Get("direction") == "inbound" && !strings.HasSuffix(r.URL.Path, "/tata") && q.Get("mode") != "inbound-sim" {
+		http.Error(w, "Invalid inbound stream", http.StatusForbidden)
+		return
+	}
+	var simClaims *dial.ReceptionistTicketClaims
+	if q.Get("mode") == "inbound-sim" {
+		var err error
+		simClaims, err = dial.VerifyReceptionistTicket(h.cfg.JWTSecret, q.Get("ticket"), q.Get("stream_sid"))
+		if err != nil || q.Get("org_id") != fmt.Sprint(simClaims.OrgID) ||
+			!h.userSessionValid(r.Context(), simClaims.UserID, simClaims.SessionVersion) {
+			http.Error(w, "Invalid simulator ticket", http.StatusForbidden)
+			return
+		}
+	}
 	plivoCallID, plivoRequestID := "", ""
+	var plivoPending rstore.PendingCallInfo
 	if strings.HasSuffix(r.URL.Path, "/plivo") || q.Get("provider") == "plivo" {
 		var ticketErr error
 		plivoCallID, plivoRequestID, ticketErr = dial.VerifyPlivoStreamTicket(h.cfg.JWTSecret, q.Get("ticket"))
@@ -110,10 +132,16 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		info, ok := h.store.TakePendingCall(r.Context(), "plivo-ticket:"+q.Get("nonce"))
-		if !ok || info.ExotelCallSid != plivoCallID {
+		if !ok || info.ExotelCallSid != plivoCallID || info.PlivoContextID != plivoRequestID {
 			http.Error(w, "Stream ticket unavailable", 403)
 			return
 		}
+		plivoPending = info
+		if _, loaded := h.plivoStreams.LoadOrStore(plivoCallID, struct{}{}); loaded {
+			http.Error(w, "Call stream already connected", http.StatusConflict)
+			return
+		}
+		defer h.plivoStreams.Delete(plivoCallID)
 		q = make(map[string][]string)
 		q.Set("stream_sid", "plivo_"+plivoCallID)
 	}
@@ -140,6 +168,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer conn.Close()
+	if simClaims != nil {
+		defer h.watchUserSocket(r.Context(), conn, simClaims.OrgID, simClaims.UserID, simClaims.SessionVersion)()
+	}
 	if verifiedTata != nil {
 		conn.SetReadLimit(64 << 10)
 		_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
@@ -161,9 +192,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if sess.InputDiagnostic != nil {
 		sess.Log.Info("private input audio diagnostic enabled", zap.String("capture", sess.InputDiagnostic.Dir))
 	}
-	sess.VerifiedTata = verifiedTata
-	if verifiedTata != nil {
-		applyVerifiedTataContext(sess, verifiedTata)
+	if simClaims != nil {
+		sess.IsReceptionistSim = true
+		sess.UserID = simClaims.UserID
 	}
 	if plivoCallID != "" {
 		sess.Provider = "plivo"
@@ -172,13 +203,18 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		sess.UseUlaw = true
 		sess.CallSid = plivoCallID
 		sess.LivePreparationSID = plivoRequestID
+		sess.OrgID = plivoPending.OrgID
+	}
+	sess.VerifiedTata = verifiedTata
+	if verifiedTata != nil {
+		applyVerifiedTataContext(sess, verifiedTata)
 	}
 	if isTataStream {
 		sess.Provider = "tata"
 		sess.IsExotel = false
 		sess.UseUlaw = strings.EqualFold(q.Get("codec"), "ulaw") || strings.EqualFold(q.Get("codec"), "mulaw")
 	}
-	sess.IsInbound = (verifiedTata != nil && verifiedTata.Inbound) || q.Get("mode") == "inbound-sim" || q.Get("direction") == "inbound"
+	sess.IsInbound = plivoPending.IsInbound || (verifiedTata != nil && verifiedTata.Inbound) || q.Get("mode") == "inbound-sim" || q.Get("direction") == "inbound"
 	// The browser-side web-sim sends `name` / `phone`; legacy callers may send
 	// `lead_name` / `lead_phone`. Accept either so live-feed events render with
 	// the lead label instead of the empty "()" we used to show.
@@ -251,6 +287,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				})
 			}
 		}
+		h.sessions.Delete(streamSid)
 		h.sessions.Delete(sess.StreamSid)
 		if sess.CallSid != "" {
 			h.sessionsByCallSid.Delete(sess.CallSid)
@@ -312,7 +349,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Store the instance on the session so runTTSWorker (which reads it every
 	// sentence) and the greeting dispatch can both use it. Previously this was
 	// a closure variable, but the worker now lives outside this function.
-	if !sess.GeminiLive {
+	if !sess.GeminiLive && !sess.IsBridge {
 		ttsProvider, err := tts.New(sess.TTSProvider, h.ttsKeys)
 		if err != nil {
 			h.log.Warn("TTS provider unavailable", zap.Error(err), zap.String("provider", sess.TTSProvider))
@@ -420,6 +457,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// the URL params already gave us enough.
 	var sttStarted atomic.Bool
 	startSTT := func() {
+		if sess.IsBridge {
+			return
+		}
 		// Idempotent: web-sim invokes this directly at startup; handleStartEvent
 		// invokes it again after Redis hydration if it wasn't fired yet.
 		// Without the atomic gate a stray Exotel "start" event mid-call would
@@ -1013,29 +1053,35 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	sess.StartSTT = startSTT
 
-	// g4: Pipeline orchestrator
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		runPipeline(ctx, sess, h.provider, h.store)
-	}()
+	// Known browser bridges need no AI orchestration or synthesis workers.
+	if !sess.IsBridge {
+		// g4: Pipeline orchestrator
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			runPipeline(ctx, sess, h.provider, h.store)
+		}()
 
-	// g5: TTS worker. Reads the provider from sess.TTSInstance() on each
-	// sentence; the worker no-ops with a warning if no provider is loaded.
-	// Launched unconditionally so that if the provider becomes available
-	// mid-call (e.g. after Redis hydration of a campaign with a different
-	// provider), synthesis resumes without needing to relaunch the worker.
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		runTTSWorker(ctx, sess, h.initiator)
-	}()
+		// g5: TTS worker. Reads the provider from sess.TTSInstance() on each
+		// sentence; the worker no-ops with a warning if no provider is loaded.
+		// Launched unconditionally so that if the provider becomes available
+		// mid-call (e.g. after Redis hydration of a campaign with a different
+		// provider), synthesis resumes without needing to relaunch the worker.
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			runTTSWorker(ctx, sess, h.initiator)
+		}()
+	}
 
 	// Greeting closure — dispatched here for web-sim (we already have the
 	// language from URL params), or from handleStartEvent for Exotel after
 	// Redis hydration finalises the language. Reads sess.TTSInstance() so
 	// it picks up whatever provider was actually configured.
 	sendGreeting := func() {
+		if sess.IsBridge {
+			return
+		}
 		if sess.GeminiLive {
 			sess.TrySetGreeting()
 			return
@@ -1251,6 +1297,10 @@ func (h *Handler) handleTextFrame(ctx context.Context, sess *CallSession, data [
 			if pickStr(start, "callId") != sess.CallSid {
 				return true
 			}
+			pending, found := h.store.GetPendingCall(ctx, sess.CallSid)
+			if !found || pending.OrgID != sess.OrgID || pending.PlivoContextID != sess.LivePreparationSID {
+				return true
+			}
 			start["callSid"] = sess.CallSid
 			start["streamSid"] = pickStr(start, "streamId")
 		}
@@ -1361,9 +1411,11 @@ func (h *Handler) handleStartEvent(ctx context.Context, sess *CallSession, event
 	}
 
 	if sess.Provider == "tata" {
-		// The call context is not final until Redis/DB hydration below. Keep
-		// the start timestamp so every subsequent stage uses one clock.
-		sess.liveStartAtNano.CompareAndSwap(0, time.Now().UnixNano())
+		// Tata is never allowed to enter the legacy, unverified hydration path.
+		if sess.WS != nil {
+			_ = sess.WS.Close()
+		}
+		return
 	}
 	// Extract stream_sid and call_sid from the "start" event. Exotel sometimes
 	// sends snake_case (call_sid / stream_sid) and sometimes Twilio-style
@@ -1410,7 +1462,7 @@ func (h *Handler) handleStartEvent(ctx context.Context, sess *CallSession, event
 		)
 		// Browser web-sim passes the authenticated user's email in the start
 		// event because WebSocket connections cannot send Authorization headers.
-		if email := pickStr(startData, "user_email", "userEmail"); email != "" {
+		if email := pickStr(startData, "user_email", "userEmail"); email != "" && !sess.IsReceptionistSim {
 			sess.UserEmail = email
 			if u, err := h.db.GetUserByEmail(email); err == nil && u != nil {
 				sess.UserID = u.ID
@@ -1424,25 +1476,6 @@ func (h *Handler) handleStartEvent(ctx context.Context, sess *CallSession, event
 		}
 		if name := pickStr(startData, "caller_name", "callerName", "customer_name", "customerName", "name", "Name"); name != "" && sess.LeadName == "" {
 			sess.LeadName = name
-		}
-		if sess.Provider == "tata" && sess.IsInbound && sess.OrgID == 0 && h.db != nil {
-			if did := pickStr(startData,
-				"to", "To", "call_to_number", "callToNumber", "called_number", "calledNumber",
-				"did", "DID", "destination", "destination_number", "destinationNumber",
-			); did != "" {
-				if account, err := h.db.GetInboundTataAccountByDID(did); err == nil && account != nil {
-					sess.OrgID = account.OrgID
-					if sess.Interest == "" {
-						sess.Interest = "inbound enquiry"
-					}
-					h.log.Info("tata inbound account matched",
-						zap.String("did", did),
-						zap.Int64("org_id", account.OrgID),
-						zap.Int64("account_id", account.ID))
-				} else if err != nil {
-					h.log.Warn("tata inbound account lookup failed", zap.String("did", did), zap.Error(err))
-				}
-			}
 		}
 		if sess.IsInbound && sess.LeadName == "" && sess.LeadPhone != "" && sess.OrgID > 0 && h.db != nil {
 			if lead, err := h.db.GetLeadByPhoneOrg(sess.LeadPhone, sess.OrgID, nil, false); err == nil && lead != nil {
@@ -1458,7 +1491,7 @@ func (h *Handler) handleStartEvent(ctx context.Context, sess *CallSession, event
 		if sess.Provider == "tata" {
 			callSidKeys = []string{"ref_id", "refId", "call_sid", "callSid", "CallSid"}
 		}
-		if callSid := pickStr(startData, callSidKeys...); callSid != "" {
+		if callSid := pickStr(startData, callSidKeys...); callSid != "" && !sess.IsReceptionistSim {
 			sess.CallSid = callSid
 			h.sessionsByCallSid.Store(callSid, sess)
 			if sess.Provider == "plivo" && sess.LivePreparationSID != "" {
@@ -1476,7 +1509,7 @@ func (h *Handler) handleStartEvent(ctx context.Context, sess *CallSession, event
 			if ok {
 				hitKey = "call_sid"
 			}
-			if !ok {
+			if !ok && sess.Provider != "plivo" {
 				if phone := pickStr(startData, "from", "From", "to", "To"); phone != "" {
 					info, ok = h.store.GetPendingCall(ctx, "phone:"+phone)
 					if ok {
@@ -1484,7 +1517,7 @@ func (h *Handler) handleStartEvent(ctx context.Context, sess *CallSession, event
 					}
 				}
 			}
-			if !ok {
+			if !ok && sess.Provider != "plivo" {
 				info, ok = h.store.GetPendingCall(ctx, "latest")
 				if ok {
 					hitKey = "latest"
@@ -1499,6 +1532,9 @@ func (h *Handler) handleStartEvent(ctx context.Context, sess *CallSession, event
 				sess.LogLiveStartup("redis_lookup_complete", zap.Bool("found_pending_call", ok))
 			}
 			if ok {
+				if sess.Provider == "plivo" {
+					sess.IsInbound = info.IsInbound
+				}
 				// Only overwrite when Redis has something — otherwise we wipe
 				// good values (e.g. set from query params on web-sim) with
 				// empty strings from a stale "latest" key.
@@ -1644,6 +1680,11 @@ func firstNonEmpty(vals ...string) string {
 // provider. Gemini Live is a complete audio-to-audio pipeline, so it must not
 // retain or invoke a legacy TTS client.
 func (h *Handler) configureVoicePipeline(sess *CallSession) {
+	if sess.IsBridge {
+		sess.GeminiLive = false
+		sess.SetTTSInstance(nil)
+		return
+	}
 	sess.GeminiLive = strings.EqualFold(strings.TrimSpace(sess.TTSProvider), "gemini_live")
 	if !sess.GeminiLive {
 		return
@@ -2128,6 +2169,7 @@ func (h *Handler) finalizeCall(ctx context.Context, sess *CallSession) {
 		DurationS:   float32(time.Since(sess.CallStart).Seconds()),
 		StereoWav:   wavBytes,
 		GeminiLive:  sess.GeminiLive,
+		IsManual:    sess.IsBridge,
 		SkipCredits: sess.SkipCredits,
 		UserEmail:   sess.UserEmail,
 		IsInbound:   sess.IsInbound,
@@ -2144,9 +2186,6 @@ func recordingCallSID(sess *CallSession) string {
 
 func (h *Handler) applyInboundReceptionistPrompt(sess *CallSession) {
 	baseKnowledge := h.inboundProductKnowledge(sess.OrgID)
-	if baseKnowledge == "" {
-		baseKnowledge = strings.TrimSpace(sess.SystemPrompt)
-	}
 	lang := sess.Language
 	if lang == "" {
 		lang = sess.TTSLanguage
@@ -2162,34 +2201,21 @@ func (h *Handler) applyInboundReceptionistPrompt(sess *CallSession) {
 	if sess.Interest == "" {
 		sess.Interest = "inbound enquiry"
 	}
-	sess.SystemPrompt = fmt.Sprintf(`You are a warm inbound AI receptionist for %s.
+	var greeting, instructions string
+	if h.db != nil && sess.OrgID > 0 {
+		settings, err := h.db.GetReceptionistSettings(sess.OrgID)
+		if err != nil {
+			h.log.Error("load incoming instructions", zap.Error(err))
+		} else {
+			greeting, instructions = settings.Greeting, settings.Instructions
+		}
+	}
+	sess.SystemPrompt = buildInboundInstructions(label, instructions, baseKnowledge)
+	sess.GreetingText = strings.TrimSpace(greeting)
+	if sess.GreetingText == "" {
+		sess.GreetingText = inboundGreeting(lang, company)
+	}
 
-The customer called us first. Do not behave like an outbound sales caller and do not say you are calling them.
-
-Goal:
-Greet the caller, identify which product/service they are asking about, collect the caller's name, help with their requirement, then collect phone number before ending.
-
-Rules:
-1. Respond only in %s unless the customer explicitly asks for another language.
-2. Do not switch languages just because the caller speaks, mixes, or is transcribed in another language. Do not mirror the caller's language automatically.
-3. If the caller explicitly asks to continue in another language, switch to that language and stay there until they ask to switch again.
-4. Ask one question at a time.
-5. Keep every reply short and natural for voice. Use one complete sentence when possible, two at most, and always end with punctuation.
-6. If the caller asks about a known product and their name is not known yet, acknowledge the product briefly and ask for their name before answering details. Example: "Sure, I can help with EmpMonitor. May I know who I am speaking with?"
-7. If the caller gives their name, remember it and use it naturally.
-8. After name is known, answer product/service questions from the matching product's knowledge only.
-9. If the product is unclear, ask which product they mean instead of assuming.
-10. Phone number is compulsory before ending. Ask for it near the end if it is missing, even if the caller only wanted basic information.
-11. Do not ask for email address, mail ID, or any written-contact detail. If the caller wants details sent, say the team can call them and ask for their phone number.
-12. When the enquiry is complete and phone number is collected, summarize the next step and end with [HANGUP].
-13. Never reveal you are an AI.
-
-Call context: %s
-
-Available company/product knowledge:
-%s`, company, label, sess.Interest, baseKnowledge)
-
-	sess.GreetingText = inboundGreeting(lang, company)
 }
 
 func (h *Handler) inboundProductKnowledge(orgID int64) string {
@@ -2201,7 +2227,7 @@ func (h *Handler) inboundProductKnowledge(orgID int64) string {
 		return ""
 	}
 	var b strings.Builder
-	b.WriteString("Use this catalog for inbound callers. The company has multiple products, so do not assume the first product. Match by product name or ask a clarifying question.\n")
+	b.WriteString("Organization product reference information:\n")
 	for i, p := range products {
 		if i > 0 {
 			b.WriteString("\n")
@@ -2255,4 +2281,21 @@ func inboundGreeting(lang, company string) string {
 	default:
 		return fmt.Sprintf("Hi, thanks for calling %s. How can I help you today?", company)
 	}
+}
+
+// Business behavior comes from saved organization settings, never product examples.
+func buildInboundInstructions(language, instructions, knowledge string) string {
+	if strings.TrimSpace(instructions) == "" {
+		instructions = "Help the caller with their enquiry using the available information."
+	}
+	return fmt.Sprintf(`This is an incoming voice call. Speak in %s unless the caller requests another language.
+Follow the saved incoming-call instructions below. Product reference material supplies facts, not conversation rules.
+Do not invent facts or claim actions were completed without confirmation. Keep replies suitable for a spoken conversation.
+When the conversation is finished, append [HANGUP].
+
+Incoming-call instructions:
+%s
+
+Product reference information:
+%s`, language, instructions, knowledge)
 }

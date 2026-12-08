@@ -1,41 +1,67 @@
 package api
 
 import (
-	"context"
-	"net/http"
+	"encoding/json"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
-func TestEmbeddedCatalogueContent(t *testing.T) {
-	raw := `<script type="application/json" id="amalgam-json">{"companyName":"United Sanitary","userEmail":"private@example.com","i18n":{"title":"Translation noise"},"menuItems":[{"title":"PIPES & FITTINGS","menuItems":[{"title":"Supreme"}]},{"title":"Hidden category","isHidden":true}],"customPage":{"sections":[{"title":"Sanitaryware","data":[{"html":"<p>Cera basins</p>\u003cscript>evil()\u003c/script><img src='data:image/png;base64,SECRETIMAGE'>"}]}]}}</script>`
-	got := domWebsiteText(raw)
-	for _, want := range []string{"United Sanitary", "PIPES & FITTINGS", "Supreme", "Cera basins"} {
-		if !strings.Contains(got, want) {
-			t.Errorf("missing %s in %s", want, got)
+func TestPublishedCatalogueResearchOnlyExtractsPresentationFields(t *testing.T) {
+	state := map[string]any{
+		"companyName":        "Example Sanitary",
+		"userEmail":          "visitor-secret@example.com",
+		"visitorId":          "tracking-secret",
+		"companyExperiments": map[string]any{"internal": "experiment-secret"},
+		"customPage": map[string]any{
+			"isPublished": true, "title": "Bathroom collection",
+			"sections": []any{
+				map[string]any{"title": "Our catalogues", "data": []any{"catalogue-reference"}},
+				map[string]any{"title": "About us", "data": []any{map[string]any{"html": "<p>Bathroom fittings since 2000.</p><script>executable-secret</script>", "script": "section-script-secret"}}},
+				map[string]any{"title": "hidden-section-secret", "isHidden": true},
+			},
+			"catalogues": []any{
+				map[string]any{"title": "Basins", "description": "Ceramic fixtures"},
+				map[string]any{"title": "hidden-secret", "isHidden": true},
+				map[string]any{"title": "draft-secret", "draft": true},
+				map[string]any{"title": "deleted-secret", "timestamp_deleted": "12345"},
+			},
+			"products": []any{map[string]any{"name": "Wall basin", "description": "<p>Compact design</p>", "stock": "inventory-secret", "price": "unverified-price-secret"}},
+		},
+	}
+	encoded, err := json.Marshal(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := `<script type="application/json" id="amalgam-json">` + string(encoded) + `</script>`
+	text := domWebsiteText(raw)
+	for _, expected := range []string{"Example Sanitary", "Bathroom collection", "Bathroom fittings since 2000", "Basins", "Wall basin", "Compact design"} {
+		if !strings.Contains(text, expected) {
+			t.Errorf("missing public content %q", expected)
 		}
 	}
-	for _, excluded := range []string{"private@example.com", "Translation noise", "Hidden category", "evil()", "SECRETIMAGE"} {
-		if strings.Contains(got, excluded) {
-			t.Errorf("included %s", excluded)
-		}
+	if strings.Contains(text, "secret") {
+		t.Fatalf("non-presentation data leaked: %s", text)
 	}
-	if extractCatalogueJSON(`{broken`) != "" {
-		t.Fatal("accepted malformed JSON")
-	}
-	got = extractCatalogueJSON(`{"companyName":"` + strings.Repeat("a", 30000) + `"}`)
-	if len(got) > 12001 {
-		t.Fatalf("unbounded text: %d", len(got))
+	if text := domWebsiteText(strings.Replace(raw, "amalgam-json", "unknown-state", 1)); text != "" {
+		t.Fatal("unknown JSON hydration was extracted")
 	}
 }
 
-func TestWebsiteDownloadAboveOldLimit(t *testing.T) {
-	body := "<html><body>" + strings.Repeat("x", 2296359) + "</body></html>"
-	client := &http.Client{Transport: websiteRoundTrip(func(r *http.Request) (*http.Response, error) {
-		return mockWebsiteResponse(r, 200, "text/html", body), nil
-	})}
-	got, _, err := fetchWebsitePage(context.Background(), client, "https://example.com")
-	if err != nil || string(got) != body {
-		t.Fatalf("large valid page failed: %v", err)
+func TestCatalogueResearchSkipsUnpublishedAndBoundsText(t *testing.T) {
+	if text := catalogueWebsiteText(`{"companyName":"Secret","customPage":{"isPublished":false,"title":"Draft page"}}`); text != "" {
+		t.Fatal("unpublished page was extracted")
+	}
+	if text := catalogueWebsiteText(`not json`); text != "" {
+		t.Fatal("malformed state was accepted")
+	}
+	state := map[string]any{"customPage": map[string]any{"isPublished": true, "products": []any{map[string]any{"name": strings.Repeat("नमस्ते", 3000)}}}}
+	encoded, err := json.Marshal(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := catalogueWebsiteText(string(encoded))
+	if len(text) > 12000 || !utf8.ValidString(text) {
+		t.Fatal("catalogue exceeded safe text budget or split UTF-8")
 	}
 }

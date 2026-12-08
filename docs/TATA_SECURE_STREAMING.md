@@ -63,6 +63,11 @@ The expected start field is callSid/call_id/callId (not the REST ref_id).
 Optional from/to fields must also match. Confirm these exact variable semantics
 with a live test; a mismatch intentionally fails closed.
 
+Invalid resolver secrets are rate-limited separately from dashboard login.
+Incoming resolution also requires a positive organization credit balance. The
+credit query observes the same resolver timeout budget. Outgoing dial requests
+do not override Smartflo's configured Dynamic endpoint with a legacy static URL.
+
 Secrets are never returned by account-list APIs. Previously issued tickets may
 remain valid for their remaining 45-second lifetime after secret rotation.
 Do not log or share the one-time secret or ticket-bearing URLs.

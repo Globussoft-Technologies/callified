@@ -28,27 +28,28 @@ import (
 
 // Server holds shared dependencies for all REST handlers.
 type Server struct {
-	db            *db.DB
-	cfg           *config.Config
-	logger        *zap.Logger
-	dispatcher    *webhook.Dispatcher
-	store         *rstore.Store
-	initiator     *dial.Initiator
-	billingSvc    *billing.Service
-	emailSvc      *email.Service
-	ragClient     *rag.Client
-	waAgent       *wa.Agent
-	waSender      waSenderIface
-	llmProvider   *llm.Provider      // Phase 4: Gemini-powered generation endpoints
-	wsHandler     activeCallLister   // wired in main.go via SetWSHandler — used by /api/active-calls
-	recordingSvc  callAnalyzer       // wired in main.go via SetRecordingService — used by /api/transcripts/{id}/conclusion
-	s3            *storage.S3Client  // nil when S3 is not configured
-	oci           *storage.OCIClient // nil when OCI is not configured
-	nas           *storage.NASClient // nil outside test* deployments
-	loginLimiter  *loginRateLimiter
-	researchOnce  sync.Once
-	researchSlots chan struct{}
-	researchMu    sync.Mutex
+	db                *db.DB
+	cfg               *config.Config
+	logger            *zap.Logger
+	dispatcher        *webhook.Dispatcher
+	store             *rstore.Store
+	initiator         *dial.Initiator
+	billingSvc        *billing.Service
+	emailSvc          *email.Service
+	ragClient         *rag.Client
+	waAgent           *wa.Agent
+	waSender          waSenderIface
+	llmProvider       *llm.Provider      // Phase 4: Gemini-powered generation endpoints
+	wsHandler         activeCallLister   // wired in main.go via SetWSHandler — used by /api/active-calls
+	recordingSvc      callAnalyzer       // wired in main.go via SetRecordingService — used by /api/transcripts/{id}/conclusion
+	s3                *storage.S3Client  // nil when S3 is not configured
+	oci               *storage.OCIClient // nil when OCI is not configured
+	nas               *storage.NASClient // nil outside test* deployments
+	loginLimiter      *loginRateLimiter
+	tataStreamLimiter *loginRateLimiter
+	researchOnce      sync.Once
+	researchSlots     chan struct{}
+	researchMu        sync.Mutex
 }
 
 // callAnalyzer is the slice of recording.Service the API needs for on-demand
@@ -56,6 +57,7 @@ type Server struct {
 // doesn't have to import the recording package (which would re-import
 // internal/llm and create a cycle).
 type callAnalyzer interface {
+	TranscribeLocalRecording(ctx context.Context, recordingURL string) ([]llm.ChatMessage, error)
 	AnalyzeCall(ctx context.Context, history []llm.ChatMessage) (*recording.Analysis, error)
 	AnalyzeCallForCampaign(ctx context.Context, orgID, campaignID int64, history []llm.ChatMessage) (*recording.Analysis, error)
 }
@@ -79,18 +81,19 @@ func New(d *db.DB, cfg *config.Config, store *rstore.Store, initiator *dial.Init
 	ragCli := rag.New(cfg.RAGServiceURL, logger)
 
 	srv := &Server{
-		db:           d,
-		cfg:          cfg,
-		logger:       logger,
-		dispatcher:   webhook.New(d, logger),
-		store:        store,
-		initiator:    initiator,
-		billingSvc:   billingSvc,
-		emailSvc:     emailSvc,
-		ragClient:    ragCli,
-		waSender:     waSend{},
-		llmProvider:  llmProvider,
-		loginLimiter: newLoginRateLimiter(),
+		db:                d,
+		cfg:               cfg,
+		logger:            logger,
+		dispatcher:        webhook.New(d, logger),
+		store:             store,
+		initiator:         initiator,
+		billingSvc:        billingSvc,
+		emailSvc:          emailSvc,
+		ragClient:         ragCli,
+		waSender:          waSend{},
+		llmProvider:       llmProvider,
+		loginLimiter:      newLoginRateLimiter(),
+		tataStreamLimiter: newLoginRateLimiter(),
 		// waAgent is wired in main.go after LLM provider is created (Phase 3C)
 	}
 	if cfg.IsTestDeployment() {
@@ -193,7 +196,25 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	// ── Subscription Management (Super Admin) ─────────────────────────────────
 	mux.HandleFunc("GET /api/admin/subscriptions", superAdmin(s.listAdminSubscriptions))
 	mux.HandleFunc("POST /api/admin/subscriptions", superAdmin(s.createOrUpdateSubscription))
-	mux.HandleFunc("GET /api/admin/subscriptions/{email}", superAdmin(s.getSubscription))
+	mux.HandleFunc("GET /api/admin/subscriptions/{email}", superAdmin(s.getAdminSubscription))
+	mux.HandleFunc("POST /api/admin/subscriptions/{id}/reconcile", superAdmin(s.reconcileSuperAdminBilling))
+	mux.HandleFunc("GET /api/admin/organizations", superAdmin(s.listSuperAdminOrganizations))
+	mux.HandleFunc("POST /api/admin/organizations", superAdmin(s.saveSuperAdminOrganization))
+	mux.HandleFunc("GET /api/admin/organizations/{id}", superAdmin(s.superAdminOrgProfile))
+	mux.HandleFunc("PATCH /api/admin/organizations/{id}", superAdmin(s.saveSuperAdminOrganization))
+	mux.HandleFunc("GET /api/admin/audit-history", superAdmin(s.listSuperAdminAudit))
+	mux.HandleFunc("PUT /api/admin/organizations/{id}/retirement", superAdmin(s.setSuperAdminRetirement))
+	mux.HandleFunc("POST /api/admin/organizations/{id}/purge", superAdmin(s.purgeSuperAdminOrganization))
+	mux.HandleFunc("POST /api/admin/organizations/{id}/admins/invite", superAdmin(s.inviteSuperAdminTenantAdmin))
+	mux.HandleFunc("PATCH /api/admin/organizations/{id}/admins/{user_id}", superAdmin(s.manageSuperAdminTenantAdmin))
+	mux.HandleFunc("PUT /api/admin/organizations/{id}/suspension", superAdmin(s.setSuperAdminOrganizationSuspension))
+	mux.HandleFunc("GET /api/admin/organizations/{id}/deletion-preview", superAdmin(s.previewSuperAdminOrganizationDeletion))
+	mux.HandleFunc("POST /api/admin/organizations/{id}/admins/{user_id}/revoke-access", superAdmin(s.manageSuperAdminTenantAdmin))
+	mux.HandleFunc("POST /api/admin/organizations/{id}/admins/{user_id}/restore-access", superAdmin(s.manageSuperAdminTenantAdmin))
+	mux.HandleFunc("POST /api/admin/organizations/{id}/admins/{user_id}/revoke-sessions", superAdmin(s.manageSuperAdminTenantAdmin))
+	mux.HandleFunc("POST /api/admin/organizations/{id}/admins/{user_id}/transfer-billing", superAdmin(s.manageSuperAdminTenantAdmin))
+	mux.HandleFunc("POST /api/admin/organizations/{id}/admins/{user_id}/send-password-reset", superAdmin(s.manageSuperAdminTenantAdmin))
+	mux.HandleFunc("GET /api/admin/organizations/{id}/admins", superAdmin(s.listSuperAdminTenantAdmins))
 
 	// ── Feature Flags (Super Admin) ───────────────────────────────────────────
 	mux.HandleFunc("POST /api/admin/feature-flags", superAdmin(s.setUserFeatureFlag))
@@ -277,6 +298,7 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/exotel-accounts", s.requireAdminPermission("provider_accounts.global")(s.createExotelAccount))
 	mux.HandleFunc("PUT /api/exotel-accounts/{id}", s.requireAdminPermission("provider_accounts.global")(s.updateExotelAccount))
 	mux.HandleFunc("DELETE /api/exotel-accounts/{id}", s.requireAdminPermission("provider_accounts.global")(s.deleteExotelAccount))
+	mux.HandleFunc("GET /api/exotel-accounts/{id}/plivo-inbound-setup", s.requireAdminPermission("provider_accounts.global")(s.plivoInboundSetup))
 
 	// ── Organizations ─────────────────────────────────────────────────────────
 	// Org-level config (voice, timezone, system prompt) is Admin-only; reads
@@ -309,6 +331,15 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	// 8kHz server-side WAV survived. That was the "recording not clear"
 	// symptom reported after Quick-Add + Sim Web Call.
 	mux.HandleFunc("POST /api/upload-recording", auth(s.uploadRecording))
+	mux.HandleFunc("GET /api/organizations/{id}/receptionist-settings", auth(s.receptionistSettings))
+	mux.HandleFunc("POST /api/organizations/{id}/receptionist-ticket", auth(s.receptionistTicket))
+	mux.HandleFunc("PUT /api/organizations/{id}/receptionist-settings", s.requireAdminPermission("settings.manage")(s.receptionistSettings))
+	mux.HandleFunc("GET /api/forwarding-numbers", auth(s.forwardingNumbers))
+	mux.HandleFunc("POST /api/forwarding-numbers", s.requireAdminPermission("provider_accounts.global")(s.forwardingNumbers))
+	mux.HandleFunc("PUT /api/forwarding-numbers/{id}", s.requireAdminPermission("provider_accounts.global")(s.forwardingNumbers))
+	mux.HandleFunc("DELETE /api/forwarding-numbers/{id}", s.requireAdminPermission("provider_accounts.global")(s.forwardingNumbers))
+	mux.HandleFunc("GET /api/exotel-accounts/{id}/incoming-route", auth(s.incomingRoute))
+	mux.HandleFunc("PUT /api/exotel-accounts/{id}/incoming-route", s.requireAdminPermission("provider_accounts.global")(s.incomingRoute))
 	mux.HandleFunc("GET /api/receptionist/calls", auth(s.listReceptionistCalls))
 	mux.HandleFunc("PATCH /api/receptionist/calls/{id}", auth(s.updateReceptionistCall))
 
@@ -336,6 +367,8 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/transcripts/{id}/review", auth(s.getTranscriptReview))
 	mux.HandleFunc("POST /api/transcripts/{id}/conclusion", auth(s.postTranscriptConclusion))
 	mux.HandleFunc("GET /api/transcripts/{id}/disposition", auth(s.getTranscriptDisposition))
+	mux.HandleFunc("GET /api/transcripts/{id}/notes", auth(s.manualCallNotes))
+	mux.HandleFunc("PATCH /api/transcripts/{id}/notes", auth(s.manualCallNotes))
 	mux.HandleFunc("PATCH /api/transcripts/{id}/disposition", auth(s.patchTranscriptDisposition))
 
 	// ── DND ───────────────────────────────────────────────────────────────────
@@ -489,11 +522,15 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /webhook/exotel/human-call", s.exotelHumanCallXML)
 	mux.HandleFunc("POST /webhook/exotel/status", s.exotelStatus)
 	mux.HandleFunc("POST /webhook/tata/status", s.tataStatus)
+	mux.HandleFunc("POST /webhook/plivo/answer", s.plivoAnswer)
+	mux.HandleFunc("POST /webhook/plivo/status", s.plivoStatus)
+	mux.HandleFunc("POST /webhook/plivo/inbound", s.plivoInbound)
+	mux.HandleFunc("POST /webhook/plivo/inbound/status", s.plivoInboundStatus)
+	mux.HandleFunc("POST /webhook/plivo/inbound/dial-action", s.plivoInboundDialAction)
+	mux.HandleFunc("POST /webhook/plivo/inbound/dial-event", s.plivoInboundDialEvent)
 	mux.HandleFunc("POST /webhook/tata/stream-url", s.tataStreamURL)
 	mux.HandleFunc("GET /api/exotel-accounts/{id}/stream-readiness", s.requireAdminPermission("provider_accounts.global")(s.tataStreamReadiness))
 	mux.HandleFunc("POST /api/exotel-accounts/{id}/stream-secret", s.requireAdminPermission("provider_accounts.global")(s.rotateTataStreamSecret))
-	mux.HandleFunc("POST /webhook/plivo/answer", s.plivoAnswer)
-	mux.HandleFunc("POST /webhook/plivo/status", s.plivoStatus)
 	mux.HandleFunc("GET /exotel/recording-ready", s.exotelRecordingReady)
 	mux.HandleFunc("POST /exotel/recording-ready", s.exotelRecordingReady)
 	mux.HandleFunc("GET /crm-webhook", s.crmWebhook)
