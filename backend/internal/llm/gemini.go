@@ -138,7 +138,7 @@ func (g *GeminiClient) GenerateText(ctx context.Context, systemPrompt, userMessa
 		},
 		GenerationConfig: geminiTextGenConfig{
 			MaxOutputTokens: maxOutputTokens,
-			ThinkingConfig:  &geminiThinkingConfig{ThinkingBudget: 0}, // disable thinking — not needed for extraction
+			ThinkingConfig:  voiceThinkingConfig(g.model),
 		},
 	}
 	if systemPrompt != "" {

@@ -23,6 +23,12 @@ import (
 // CallSession holds all per-call state for one WebSocket connection.
 // Hot-path fields (audio path) use atomics or channels — no locks.
 type CallSession struct {
+	noiseWarning       noiseWarning
+	noiseSpeechNano    atomic.Int64
+	noiseReplyPending  atomic.Bool
+	noiseNoticeQueued  atomic.Bool
+	noiseNoticePlaying atomic.Bool
+
 	VerifiedTata       *rstore.TataStreamContext
 	TataStartVerified  bool
 	plivoOutput        plivoPlayback
