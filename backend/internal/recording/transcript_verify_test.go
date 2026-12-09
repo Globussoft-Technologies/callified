@@ -1,11 +1,16 @@
 package recording
 
 import (
+	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/globussoft/callified-backend/internal/audio"
+	"github.com/globussoft/callified-backend/internal/config"
 	"github.com/globussoft/callified-backend/internal/llm"
+	"github.com/stretchr/testify/require"
 )
 
 func TestCustomerAudioCorrectionPreservesOriginalAndAgent(t *testing.T) {
@@ -82,4 +87,37 @@ func TestTranscriptReviewBudgetScalesAndIsBounded(t *testing.T) {
 			t.Fatalf("segments=%d: got %d, want %d", tc.segments, got, tc.want)
 		}
 	}
+}
+
+func TestCustomerAudioReviewUsesCorrectionSchema(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request struct {
+			GenerationConfig struct {
+				Schema struct {
+					Required   []string                   `json:"required"`
+					Properties map[string]json.RawMessage `json:"properties"`
+				} `json:"responseSchema"`
+			} `json:"generationConfig"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Error(err)
+			w.WriteHeader(400)
+			return
+		}
+		schema := request.GenerationConfig.Schema
+		if len(schema.Required) != 1 || schema.Required[0] != "corrections" || schema.Properties["corrections"] == nil || schema.Properties["turns"] != nil {
+			t.Errorf("customer review requires a corrections-only schema, got %v", schema.Required)
+			w.WriteHeader(400)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"candidates": []any{map[string]any{"finishReason": "STOP", "content": map[string]any{"parts": []any{map[string]string{"text": `{"corrections":[{"index":0,"corrected":"Koramangala","confidence":"high"}]}`}}}}}})
+	}))
+	defer server.Close()
+	service := &Service{cfg: &config.Config{GeminiAPIKey: "test", GeminiModel: "gemini-test", GeminiBaseURL: server.URL}}
+	history := []llm.ChatMessage{{Role: "user", Text: "code mongla"}}
+	stereo := audio.BuildStereoWAV([]audio.TimedChunk{{Data: []byte{1, 0, 2, 0}}}, nil)
+	original, suggestions, err := service.verifyCustomerTranscript(context.Background(), history, stereo)
+	require.NoError(t, err)
+	require.Equal(t, "code mongla", original[0].Text)
+	require.Equal(t, "Koramangala", suggestions[0])
 }

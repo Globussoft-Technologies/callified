@@ -68,7 +68,7 @@ Index is zero-based into that array. Return only segments for which the audio CL
 	verifyCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 	client := llm.NewGeminiClient(apiKey, s.cfg.GeminiModel, s.cfg.GeminiBaseURL)
-	result, err := client.GenerateAudioText(verifyCtx, instruction, mono, transcriptReviewTokenBudget(len(userTexts)))
+	result, err := client.GenerateAudioText(verifyCtx, instruction, mono, transcriptReviewTokenBudget(len(userTexts)), transcriptCorrectionSchema())
 	if err != nil {
 		return history, nil, err
 	}
@@ -141,4 +141,21 @@ func transcriptReviewTokenBudget(segments int) int {
 		return 8192
 	}
 	return segments * 256
+}
+
+// transcriptCorrectionSchema is only for reviewing existing customer segments.
+func transcriptCorrectionSchema() map[string]any {
+	return map[string]any{
+		"type": "OBJECT", "required": []string{"corrections"},
+		"properties": map[string]any{"corrections": map[string]any{
+			"type": "ARRAY", "items": map[string]any{
+				"type": "OBJECT", "required": []string{"index", "corrected", "confidence"},
+				"properties": map[string]any{
+					"index":      map[string]any{"type": "INTEGER"},
+					"corrected":  map[string]any{"type": "STRING"},
+					"confidence": map[string]any{"type": "STRING", "enum": []string{"high"}},
+				},
+			},
+		}},
+	}
 }

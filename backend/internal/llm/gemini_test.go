@@ -144,13 +144,16 @@ func TestAudioReviewStructuredJSONAndFailureHandling(t *testing.T) {
 				require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
 				cfg := body["generationConfig"].(map[string]any)
 				require.Equal(t, "application/json", cfg["responseMimeType"])
-				require.NotNil(t, cfg["responseSchema"])
+				require.Equal(t, []any{"corrections"}, cfg["responseSchema"].(map[string]any)["required"])
 				require.Equal(t, float64(0), cfg["thinkingConfig"].(map[string]any)["thinkingBudget"])
 				_, _ = w.Write([]byte(tc.body))
 			}))
 			defer server.Close()
 			client := NewGeminiClient("test-key", "gemini-2.5-flash", server.URL)
-			text, err := client.GenerateAudioText(context.Background(), "Review audio", []byte("test audio"), 2048)
+			text, err := client.GenerateAudioText(context.Background(), "Review audio", []byte("test audio"), 2048, map[string]any{
+				"type": "OBJECT", "required": []string{"corrections"},
+				"properties": map[string]any{"corrections": map[string]any{"type": "ARRAY", "items": map[string]any{"type": "STRING"}}},
+			})
 			if tc.fail {
 				require.Error(t, err)
 				require.Empty(t, text)

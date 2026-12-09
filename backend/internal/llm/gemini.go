@@ -183,9 +183,9 @@ func (g *GeminiClient) GenerateText(ctx context.Context, systemPrompt, userMessa
 	return strings.TrimSpace(sb.String()), nil
 }
 
-// GenerateAudioText sends a customer-only WAV and instructions to a Gemini
-// generateContent model. It is for asynchronous post-call verification only.
-func (g *GeminiClient) GenerateAudioText(ctx context.Context, instruction string, wav []byte, maxOutputTokens int) (string, error) {
+// GenerateAudioText sends a WAV, instructions, and the caller's response schema to a Gemini
+// generateContent model for asynchronous post-call transcription or review.
+func (g *GeminiClient) GenerateAudioText(ctx context.Context, instruction string, wav []byte, maxOutputTokens int, responseSchema map[string]any) (string, error) {
 	if g.apiKey == "" {
 		return "", fmt.Errorf("gemini: GEMINI_API_KEY not set")
 	}
@@ -201,19 +201,7 @@ func (g *GeminiClient) GenerateAudioText(ctx context.Context, instruction string
 			MaxOutputTokens:  maxOutputTokens,
 			ThinkingConfig:   voiceThinkingConfig(g.model),
 			ResponseMIMEType: "application/json",
-			ResponseSchema: map[string]any{
-				"type": "OBJECT", "required": []string{"corrections"},
-				"properties": map[string]any{"corrections": map[string]any{
-					"type": "ARRAY", "items": map[string]any{
-						"type": "OBJECT", "required": []string{"index", "corrected", "confidence"},
-						"properties": map[string]any{
-							"index":      map[string]any{"type": "INTEGER"},
-							"corrected":  map[string]any{"type": "STRING"},
-							"confidence": map[string]any{"type": "STRING", "enum": []string{"high"}},
-						},
-					},
-				}},
-			},
+			ResponseSchema:   responseSchema,
 		},
 	})
 	if err != nil {
