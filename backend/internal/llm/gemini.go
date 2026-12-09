@@ -99,8 +99,10 @@ type geminiTextRequest struct {
 }
 
 type geminiTextGenConfig struct {
-	MaxOutputTokens int                   `json:"maxOutputTokens"`
-	ThinkingConfig  *geminiThinkingConfig `json:"thinkingConfig,omitempty"`
+	ResponseMIMEType string                `json:"responseMimeType,omitempty"`
+	ResponseSchema   map[string]any        `json:"responseSchema,omitempty"`
+	MaxOutputTokens  int                   `json:"maxOutputTokens"`
+	ThinkingConfig   *geminiThinkingConfig `json:"thinkingConfig,omitempty"`
 }
 
 type geminiThinkingConfig struct {
@@ -109,7 +111,8 @@ type geminiThinkingConfig struct {
 
 type geminiTextResponse struct {
 	Candidates []struct {
-		Content struct {
+		FinishReason string `json:"finishReason"`
+		Content      struct {
 			Parts []struct {
 				Text    string `json:"text"`
 				Thought bool   `json:"thought,omitempty"`
@@ -180,9 +183,9 @@ func (g *GeminiClient) GenerateText(ctx context.Context, systemPrompt, userMessa
 	return strings.TrimSpace(sb.String()), nil
 }
 
-// GenerateAudioText sends a customer-only WAV and instructions to a Gemini
-// generateContent model. It is for asynchronous post-call verification only.
-func (g *GeminiClient) GenerateAudioText(ctx context.Context, instruction string, wav []byte, maxOutputTokens int) (string, error) {
+// GenerateAudioText sends a WAV, instructions, and the caller's response schema to a Gemini
+// generateContent model for asynchronous post-call transcription or review.
+func (g *GeminiClient) GenerateAudioText(ctx context.Context, instruction string, wav []byte, maxOutputTokens int, responseSchema map[string]any) (string, error) {
 	if g.apiKey == "" {
 		return "", fmt.Errorf("gemini: GEMINI_API_KEY not set")
 	}
@@ -194,7 +197,12 @@ func (g *GeminiClient) GenerateAudioText(ctx context.Context, instruction string
 			{Text: instruction},
 			{InlineData: &geminiInlineData{MIMEType: "audio/wav", Data: base64.StdEncoding.EncodeToString(wav)}},
 		}}},
-		GenerationConfig: geminiTextGenConfig{MaxOutputTokens: maxOutputTokens},
+		GenerationConfig: geminiTextGenConfig{
+			MaxOutputTokens:  maxOutputTokens,
+			ThinkingConfig:   voiceThinkingConfig(g.model),
+			ResponseMIMEType: "application/json",
+			ResponseSchema:   responseSchema,
+		},
 	})
 	if err != nil {
 		return "", fmt.Errorf("gemini: marshal audio request: %w", err)
@@ -221,15 +229,27 @@ func (g *GeminiClient) GenerateAudioText(ctx context.Context, instruction string
 	if result.Error != nil {
 		return "", fmt.Errorf("gemini: audio API error %d: %s", result.Error.Code, result.Error.Message)
 	}
+	if len(result.Candidates) == 0 {
+		return "", fmt.Errorf("gemini: audio review returned no candidate")
+	}
+	candidate := result.Candidates[0]
+	if candidate.FinishReason != "" && candidate.FinishReason != "STOP" {
+		return "", fmt.Errorf("gemini: audio review incomplete (finish reason %s)", candidate.FinishReason)
+	}
 	var out strings.Builder
-	for _, cand := range result.Candidates {
-		for _, part := range cand.Content.Parts {
-			if !part.Thought {
-				out.WriteString(part.Text)
-			}
+	for _, part := range candidate.Content.Parts {
+		if !part.Thought {
+			out.WriteString(part.Text)
 		}
 	}
-	return strings.TrimSpace(out.String()), nil
+	text := strings.TrimSpace(out.String())
+	if text == "" {
+		return "", fmt.Errorf("gemini: audio review returned empty text")
+	}
+	if !json.Valid([]byte(text)) {
+		return "", fmt.Errorf("gemini: audio review returned invalid or truncated JSON")
+	}
+	return text, nil
 }
 
 // StreamTokens streams tokens from Gemini, calling onToken for each text chunk.
@@ -363,7 +383,7 @@ func voiceActionTools() []geminiTool {
 	return []geminiTool{{
 		FunctionDeclarations: []geminiFunctionDeclaration{{
 			Name: "complete_call",
-			Description: "Finish the phone call after the customer has explicitly confirmed a demo/appointment time, declined, or asked to end. " +
+			Description: "Finish when the configured objective is complete and the customer is ready to finish, or the customer declines or asks to stop. Do not close merely because scheduling details were collected; address outstanding questions first. " +
 				"Do not call this while another question is needed.",
 			Parameters: map[string]any{
 				"type": "OBJECT",
@@ -374,7 +394,7 @@ func voiceActionTools() []geminiTool {
 					},
 					"outcome": map[string]any{
 						"type": "STRING",
-						"enum": []string{"appointment_booked", "customer_declined", "customer_requested_end"},
+						"enum": []string{"appointment_booked", "conversation_completed", "customer_declined", "customer_requested_end"},
 					},
 				},
 				"required": []string{"spoken_text", "outcome"},

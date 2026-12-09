@@ -42,12 +42,18 @@ type Config struct {
 	GroqModel                     string `env:"GROQ_MODEL"        envDefault:"llama-3.3-70b-versatile"`
 	LLMProvider                   string `env:"LLM_PROVIDER"      envDefault:"gemini"`
 	GeminiLiveAudioDiagnosticsDir string `env:"GEMINI_LIVE_AUDIO_DIAGNOSTICS_DIR" envDefault:""`
+	GeminiLiveInputDiagnosticsDir string `env:"GEMINI_LIVE_INPUT_DIAGNOSTICS_DIR" envDefault:""`
+	GeminiLiveInputGainEnabled    bool   `env:"GEMINI_LIVE_INPUT_GAIN_ENABLED" envDefault:"false"`
 	GeminiLiveURL                 string `env:"GEMINI_LIVE_URL"`
 	GeminiLiveAPIKey              string `env:"GEMINI_LIVE_API_KEY" envDefault:""`
 	GeminiLiveAuthMode            string `env:"GEMINI_LIVE_AUTH_MODE" envDefault:"google_api_key"`
 	GeminiLiveModel               string `env:"GEMINI_LIVE_MODEL" envDefault:"gemini-3.8-live"`
 	GeminiLiveVoice               string `env:"GEMINI_LIVE_VOICE" envDefault:"en-in-csagent-12"`
 	RAGServiceURL                 string `env:"RAG_SERVICE_URL"   envDefault:"http://rag-service:8002"`
+
+	// Hush is opt-in until tested with the deployment's actual call recordings.
+	HushEnabled bool   `env:"HUSH_ENABLED" envDefault:"false"`
+	HushURL     string `env:"HUSH_URL" envDefault:"ws://hush:8003/process"`
 
 	// Deepgram
 	DeepgramAPIKey string `env:"DEEPGRAM_API_KEY"`

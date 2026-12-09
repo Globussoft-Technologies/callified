@@ -74,3 +74,40 @@ func TestAICallTranscriptionUsesRecordedAgentAndCustomer(t *testing.T) {
 	require.Equal(t, "model", history[0].Role)
 	require.Equal(t, "user", history[1].Role)
 }
+
+// Full transcription must request turns, not the corrections-only review schema.
+func TestRecordedAudioUsesTranscriptionSchema(t *testing.T) {
+	for _, manual := range []bool{true, false} {
+		t.Run(map[bool]string{true: "manual", false: "AI"}[manual], func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var request struct {
+					GenerationConfig struct {
+						Schema struct {
+							Required   []string                   `json:"required"`
+							Properties map[string]json.RawMessage `json:"properties"`
+						} `json:"responseSchema"`
+					} `json:"generationConfig"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+					t.Error(err)
+					w.WriteHeader(400)
+					return
+				}
+				schema := request.GenerationConfig.Schema
+				if len(schema.Required) != 1 || schema.Required[0] != "turns" || schema.Properties["turns"] == nil {
+					t.Errorf("full transcription requires a turns schema, got required=%v", schema.Required)
+					// A schema-conforming Gemini response cannot supply the expected turns.
+					_ = json.NewEncoder(w).Encode(map[string]any{"candidates": []any{map[string]any{"finishReason": "STOP", "content": map[string]any{"parts": []any{map[string]string{"text": `{"corrections":[]}`}}}}}})
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"candidates": []any{map[string]any{"finishReason": "STOP", "content": map[string]any{"parts": []any{map[string]string{"text": `{"turns":[{"role":"model","text":"When should I call?"},{"role":"user","text":"Tomorrow."}]}`}}}}}})
+			}))
+			defer server.Close()
+			service := &Service{cfg: &config.Config{GeminiAPIKey: "test", GeminiModel: "gemini-test", GeminiBaseURL: server.URL}}
+			history, err := service.transcribeCallAudio(context.Background(), []byte("audio"), manual)
+			require.NoError(t, err)
+			require.Len(t, history, 2)
+			require.Equal(t, "Tomorrow.", history[1].Text)
+		})
+	}
+}
