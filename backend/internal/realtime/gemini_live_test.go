@@ -11,13 +11,15 @@ import (
 
 func TestSetupEnablesNativeLiveAudioFeatures(t *testing.T) {
 	client := New(Config{
-		Model: "gemini-3.8-live", Voice: "Kore", Language: "te",
+		Model: "gemini-4-live", Voice: "Kore", Language: "te",
 		SystemPrompt: "Product: Globus CRM",
 	}, Callbacks{})
 	raw, err := json.Marshal(client.setupMessage())
 	assert.NoError(t, err)
 	setup := string(raw)
 
+	assert.Contains(t, setup, `"model":"models/gemini-4-live"`)
+	assert.NotContains(t, setup, `"thinkingConfig"`)
 	assert.Contains(t, setup, `"responseModalities":["AUDIO"]`)
 	assert.Contains(t, setup, `"voiceName":"Kore"`)
 	assert.Contains(t, setup, `"inputAudioTranscription":{}`)

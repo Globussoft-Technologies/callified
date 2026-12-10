@@ -45,7 +45,7 @@ type Config struct {
 	GeminiLiveURL                 string `env:"GEMINI_LIVE_URL"`
 	GeminiLiveAPIKey              string `env:"GEMINI_LIVE_API_KEY" envDefault:""`
 	GeminiLiveAuthMode            string `env:"GEMINI_LIVE_AUTH_MODE" envDefault:"google_api_key"`
-	GeminiLiveModel               string `env:"GEMINI_LIVE_MODEL" envDefault:"gemini-3.8-live"`
+	GeminiLiveModel               string `env:"GEMINI_LIVE_MODEL" envDefault:"gemini-4-live"`
 	GeminiLiveVoice               string `env:"GEMINI_LIVE_VOICE" envDefault:"en-in-csagent-12"`
 	RAGServiceURL                 string `env:"RAG_SERVICE_URL"   envDefault:"http://rag-service:8002"`
 

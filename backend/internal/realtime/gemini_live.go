@@ -242,7 +242,7 @@ func liveControlMessage(instruction string) map[string]any {
 			"role":  "user",
 			"parts": []any{map[string]string{"text": instruction}},
 		}},
-		// Gemini 3.8 Live guarantees that completed client content interrupts
+		// Gemini Live fast mode guarantees that completed client content interrupts
 		// active generation. Language redirects use this to replace a pending
 		// old-language reply immediately instead of waiting for it to finish.
 		"turnComplete": true,
