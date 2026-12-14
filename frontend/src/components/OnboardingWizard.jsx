@@ -20,8 +20,8 @@ export default function OnboardingWizard({ apiFetch, API_URL, selectedOrg, orgPr
   const fileInputRef = useRef(null);
 
   // Step 2: Voice
-  const [voiceProvider, setVoiceProvider] = useState('sarvam');
-  const [voiceId, setVoiceId] = useState('');
+  const [voiceProvider, setVoiceProvider] = useState('gemini_live');
+  const [voiceId, setVoiceId] = useState('Kore');
   const [language, setLanguage] = useState('hi');
   const [savingVoice, setSavingVoice] = useState(false);
 
@@ -217,9 +217,10 @@ export default function OnboardingWizard({ apiFetch, API_URL, selectedOrg, orgPr
                 <div>
                   <label style={{ display: 'block', color: '#cbd5e1', fontSize: '0.85rem', marginBottom: '6px' }}>Provider</label>
                   <AppSelect value={voiceProvider} options={[
-                    { value: 'sarvam', label: 'Sarvam AI' },
-                    { value: 'elevenlabs', label: 'ElevenLabs' },
-                    { value: 'smallest', label: 'SmallestAI' },
+                    // { value: 'sarvam', label: 'Sarvam AI' },
+                    { value: 'gemini_live', label: 'Gemini Live' },
+                    // { value: 'elevenlabs', label: 'ElevenLabs' },
+                    // { value: 'smallest', label: 'SmallestAI' },
                   ]} onChange={value => { setVoiceProvider(value); setVoiceId(''); }} />
                 </div>
                 <div>

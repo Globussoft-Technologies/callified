@@ -1536,6 +1536,11 @@ func (h *Handler) handleStartEvent(ctx context.Context, sess *CallSession, event
 				sess.SkipCredits = info.SkipCredits
 				sess.UserEmail = info.UserEmail
 				sess.UserID = info.UserID
+				// Establish bridge mode before selecting the pipeline or releasing
+				// live context readiness. Manual calls must not retain AI state.
+				if info.IsBridge {
+					sess.IsBridge = true
+				}
 				// Rebuild SystemPrompt and GreetingText now that we know the
 				// real campaign/org/lead. The initial initializeCall ran
 				// before the start event with all-zero IDs (Exotel's Passthru
@@ -1557,15 +1562,14 @@ func (h *Handler) handleStartEvent(ctx context.Context, sess *CallSession, event
 				// The TTS worker reads sess.TTSInstance() on every sentence, so
 				// swapping it here makes subsequent synthesis use the correct
 				// provider without restarting the goroutine.
-				if sess.TTSProvider != "" && !sess.GeminiLive {
+				if !sess.IsBridge && sess.TTSProvider != "" && !sess.GeminiLive {
 					if newProv, err := tts.New(sess.TTSProvider, h.ttsKeys); err == nil && newProv != nil {
 						sess.SetTTSInstance(newProv)
 					}
 				}
 				// Bridge mode: skip AI pipeline entirely (no STT, no greeting).
 				// Audio from Exotel is relayed to the agent browser via BridgeCh.
-				if info.IsBridge {
-					sess.IsBridge = true
+				if sess.IsBridge {
 					sess.StartSTT = nil
 					sess.SendGreeting = nil
 					h.log.Info("bridge mode: AI pipeline skipped", zap.String("call_sid", callSid))
@@ -1642,7 +1646,15 @@ func firstNonEmpty(vals ...string) string {
 // provider. Gemini Live is a complete audio-to-audio pipeline, so it must not
 // retain or invoke a legacy TTS client.
 func (h *Handler) configureVoicePipeline(sess *CallSession) {
-	sess.GeminiLive = strings.EqualFold(strings.TrimSpace(sess.TTSProvider), "gemini_live")
+	if sess.IsBridge {
+		sess.GeminiLive = false
+		return
+	}
+	if !strings.EqualFold(strings.TrimSpace(sess.TTSProvider), "gemini_live") {
+		sess.TTSVoiceID = db.DefaultTTSVoiceID
+	}
+	sess.TTSProvider = db.DefaultTTSProvider
+	sess.GeminiLive = true
 	if !sess.GeminiLive {
 		return
 	}

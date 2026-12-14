@@ -213,8 +213,7 @@ func (d *DB) UpdateOrganizationTimezone(orgID int64, tz string) error {
 
 // GetOrganizationVoiceSettings returns TTS settings for an org with fallback
 // defaults. When the org has nothing configured (or the row is missing), we
-// return Sarvam / Aditya / English — the platform-wide default the user asked
-// to keep for all calls. Each column also coalesces individually so partial
+// return Gemini Live / Kore / English. Each column also coalesces individually so partial
 // configs don't leak blanks into the call pipeline.
 func (d *DB) GetOrganizationVoiceSettings(orgID int64) (VoiceSettings, error) {
 	var provider, voiceID, lang sql.NullString
@@ -230,7 +229,10 @@ func (d *DB) GetOrganizationVoiceSettings(orgID int64) (VoiceSettings, error) {
 			MaxCallDurationSeconds: 0,
 		}, nil
 	}
-	prov := coalesceStr(provider.String, DefaultTTSProvider)
+	prov := DefaultTTSProvider
+	if provider.String != prov {
+		voiceID.String = DefaultTTSVoiceID
+	}
 	return VoiceSettings{
 		TTSProvider:            prov,
 		TTSVoiceID:             coalesceStr(voiceID.String, DefaultVoiceIDFor(prov)),
@@ -243,12 +245,11 @@ func (d *DB) GetOrganizationVoiceSettings(orgID int64) (VoiceSettings, error) {
 // configured. Kept as package-level constants so every fallback path (org,
 // campaign, pipeline) stays in sync.
 //
-// DefaultTTSVoiceID is the "Aditya persona" equivalent on Sarvam. Other
-// providers don't have a voice literally named Aditya, so DefaultVoiceIDFor
-// returns the closest-role male default for each provider.
+// DefaultTTSVoiceID is the Gemini Kore voice used for unconfigured AI calls.
 const (
-	DefaultTTSProvider = "sarvam"
-	DefaultTTSVoiceID  = "aditya"
+	// DefaultTTSProvider = "sarvam" // Legacy provider disabled for AI calls.
+	DefaultTTSProvider = "gemini_live"
+	DefaultTTSVoiceID  = "Kore"
 	DefaultTTSLanguage = "en"
 )
 
