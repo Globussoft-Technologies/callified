@@ -327,39 +327,34 @@ docker compose up -d --no-deps --build go-audio
 
 ## 🔁 Docker Dev Mode (Hot Reload)
 
-A `docker-compose.override.yml` file is included that enables full hot-reload for **both** backend and frontend inside Docker. It is picked up **automatically** — no extra flags needed.
+Development mode is opt-in and requires Docker Compose 2.24.4 or newer. Plain `docker compose up` serves the built frontend through Nginx. The dev override binds Vite to host loopback only; do not proxy it on a public domain.
 
 **What it does:**
-- **Backend** — mounts repo into the `python-api` container, runs uvicorn with `--reload` so any `.py` save triggers an instant restart
-- **Frontend** — adds a dedicated `frontend` service (`node:20-alpine`) running the Vite dev server with full HMR; any `frontend/src/` save updates the browser instantly
+- **RAG service** — mounts the RAG sources into the container and runs uvicorn with reload
+- **Frontend** — replaces Nginx with the Vite dev server on `127.0.0.1:5173`
 - **Go audio** — runs unchanged from the built image; rebuild it separately with `--no-deps --build go-audio`
-- Disables `restart: always` on Python + frontend so crashes stay visible in logs
-
-> **Note:** `watchfiles` is required for uvicorn `--reload`. It is already in `requirements.txt`. Run `--build` once after a fresh pull.
 
 ### Starting the dev stack
 
 ```bash
-docker compose up python-api frontend
+docker compose -f docker-compose.yml -f docker-compose.dev.yml up --build
 ```
 
-This starts **5 containers** total: `mysql`, `redis`, `python-api` (hot-reload), `go-audio`, `frontend` (Vite HMR).
-
-**Open `http://localhost:5173` in your browser** — not 8000. The Vite dev server proxies all `/api`, `/ws`, `/ping` and `/recordings` requests to the FastAPI backend on port 8000.
+Open **http://localhost:5173**. Vite proxies API and WebSocket requests to the Go backend.
 
 ### Port map in dev mode
 
 | Container | What it serves | URL |
 |-----------|---------------|-----|
 | `frontend` | React app (Vite HMR) | **http://localhost:5173** ← use this |
-| `python-api` | FastAPI + last built static files | http://localhost:8000 |
+| `rag-service` | RAG microservice | http://localhost:8002 |
 | `go-audio` | WebSocket audio pipeline | ws://localhost:8001 |
 | `mysql` | MySQL 8.0 | localhost:3307 |
 | `redis` | Redis 7 | localhost:6380 |
 
 ### Backend hot-reload
 
-Edit any `.py` file and save. You'll see in the logs within ~1 second:
+Edit `rag.py` or `rag_service.py` to trigger uvicorn reload:
 ```
 WARNING:  WatchFiles detected changes in 'routes.py', reloading...
 INFO:     Application startup complete.
@@ -369,28 +364,21 @@ INFO:     Application startup complete.
 
 Edit any file under `frontend/src/` and save. The browser updates instantly without a full page reload — React state is preserved where possible.
 
-### First-time build (or after adding pip packages)
+### Production build
 
 ```bash
-docker compose up --build python-api frontend
-```
-
-### Skip the override (production build)
-
-```bash
-docker compose -f docker-compose.yml up --build
+docker compose up --build
 ```
 
 ### Summary
 
 | Change type | Action needed | Reload type |
 |-------------|--------------|-------------|
-| Backend `.py` file | Save the file | uvicorn restarts (~1s) |
+| RAG source file | Save the file | uvicorn restarts |
 | `frontend/src/` file | Save the file | Vite HMR (instant, no page reload) |
-| New pip package in `requirements.txt` | `docker compose up --build python-api` | Full image rebuild |
-| New Go source file | `docker compose up -d --no-deps --build go-audio` | Go recompile (~10s) |
-| New npm package in `package.json` | `docker compose restart frontend` | npm install + Vite restart |
-| Env var in `.env` | `docker compose up python-api go-audio frontend` | No rebuild needed |
+| New pip package in `requirements.rag.txt` | Run the dev stack command with `--build` | RAG image rebuild |
+| New Go source file | Run the dev stack command with `--build` | Go image rebuild |
+| Frontend lockfile change | Restart `frontend` with both Compose files | `npm ci` + Vite restart |
 
 ---
 
@@ -432,7 +420,7 @@ docker compose restart go-audio
 **Fix:** `docker compose up --build python-api`
 
 **Cause 2:** `--loop uvloop` and `--reload` were both set — they are mutually exclusive.
-**Fix:** Already resolved in `docker-compose.override.yml` — `--loop uvloop` is omitted in dev mode.
+**Fix:** `--loop uvloop` is omitted in `docker-compose.dev.yml`.
 
 ### Container exits immediately with low memory (~25 MB shown in `docker ps`)
 
