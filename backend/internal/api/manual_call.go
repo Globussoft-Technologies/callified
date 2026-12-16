@@ -1,13 +1,17 @@
 package api
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"time"
+	"net/url"
+	"strings"
 
 	"go.uber.org/zap"
 
+	"github.com/globussoft/callified-backend/internal/db"
 	"github.com/globussoft/callified-backend/internal/dial"
 	rstore "github.com/globussoft/callified-backend/internal/redis"
 )
@@ -19,11 +23,12 @@ import (
 // in Redis and returns a stream_sid the caller must open /media-stream with
 // (the browser sends mic PCM, the server streams TTS back).
 type manualCallRequest struct {
-	Name       string `json:"name"`
-	Phone      string `json:"phone"`
-	Mode       string `json:"mode"` // "dial" | "web-sim"
-	CampaignID int64  `json:"campaign_id"`
-	Interest   string `json:"interest"`
+	Name            string `json:"name"`
+	Phone           string `json:"phone"`
+	Mode            string `json:"mode"` // "dial" | "web-sim"
+	CampaignID      int64  `json:"campaign_id"`
+	Interest        string `json:"interest"`
+	ClientReference string `json:"client_reference"`
 }
 
 // manualCall is the single REST entry point for external projects that want
@@ -64,11 +69,6 @@ func (s *Server) manualCall(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if body.Name == "" || body.Phone == "" {
-		writeError(w, http.StatusBadRequest, "name and phone required")
-		return
-	}
-
 	mode := body.Mode
 	if mode == "" {
 		mode = "dial"
@@ -76,6 +76,18 @@ func (s *Server) manualCall(w http.ResponseWriter, r *http.Request) {
 	if mode != "dial" && mode != "web-sim" {
 		writeError(w, http.StatusBadRequest, "mode must be 'dial' or 'web-sim'")
 		return
+	}
+	if mode == "dial" && (body.Name == "" || body.Phone == "") {
+		writeError(w, http.StatusBadRequest, "name and phone required")
+		return
+	}
+	body.ClientReference = strings.TrimSpace(body.ClientReference)
+	if len(body.ClientReference) > 128 {
+		writeError(w, http.StatusBadRequest, "client_reference must not exceed 128 bytes")
+		return
+	}
+	if mode == "web-sim" && body.Name == "" {
+		body.Name = "CRM User"
 	}
 	if mode == "dial" && !s.requirePermission(w, r, "calls.dial") {
 		return
@@ -96,6 +108,12 @@ func (s *Server) manualCall(w http.ResponseWriter, r *http.Request) {
 	var vs any
 	if body.CampaignID > 0 {
 		if !s.canViewCampaign(ac, body.CampaignID) {
+			writeError(w, http.StatusNotFound, "campaign not found")
+			return
+		}
+		// Admin campaign visibility can be broader than this integration's org.
+		campaign, err := s.db.GetCampaignByID(body.CampaignID)
+		if err != nil || campaign == nil || campaign.OrgID != ac.OrgID {
 			writeError(w, http.StatusNotFound, "campaign not found")
 			return
 		}
@@ -137,10 +155,21 @@ func (s *Server) manualCall(w http.ResponseWriter, r *http.Request) {
 		})
 
 	case "web-sim":
-		streamSid := fmt.Sprintf("web_sim_%d_%d", ac.OrgID, time.Now().UnixMilli())
+		nonce := make([]byte, 16)
+		if _, err := rand.Read(nonce); err != nil {
+			writeError(w, http.StatusInternalServerError, "could not create web-sim session")
+			return
+		}
+		streamSid := "web_sim_api_" + hex.EncodeToString(nonce)
+		ticket, err := dial.WebSimTicket(s.cfg.JWTSecret, streamSid, ac.OrgID, ac.UserID)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "could not authorize web-sim session")
+			return
+		}
 		// Pre-register a pending call so the wshandler can hydrate the
 		// session as soon as the browser opens /media-stream.
 		pending := rstore.PendingCallInfo{
+			ClientReference:        body.ClientReference,
 			Name:                   body.Name,
 			Phone:                  body.Phone,
 			OrgID:                  ac.OrgID,
@@ -153,14 +182,34 @@ func (s *Server) manualCall(w http.ResponseWriter, r *http.Request) {
 			UserEmail:              ac.Email,
 			UserID:                 ac.UserID,
 		}
-		_ = s.store.SetPendingCall(r.Context(), "latest", pending)
-		_ = s.store.SetPendingCall(r.Context(), "phone:"+body.Phone, pending)
+		// Never use the shared latest/phone fallback for API simulator sessions.
+		// Two CRM users may start calls to the same number at the same time.
+		if err := s.store.SetPendingCall(r.Context(), streamSid, pending); err != nil {
+			s.logger.Warn("manualCall: save web-sim session failed", zap.Error(err))
+			writeError(w, http.StatusServiceUnavailable, "could not save web-sim session")
+			return
+		}
+		if err := s.webSimStore().CreateWebSimSession(r.Context(), db.WebSimSession{
+			StreamSid: streamSid, OrgID: ac.OrgID, CampaignID: body.CampaignID, UserID: ac.UserID,
+			ClientReference: body.ClientReference,
+		}); err != nil {
+			s.store.DeletePendingCall(r.Context(), streamSid)
+			s.logger.Warn("manualCall: persist web-sim identity failed", zap.Error(err))
+			writeError(w, http.StatusServiceUnavailable, "could not create web-sim session")
+			return
+		}
+		query := url.Values{"mode": {"web-sim"}, "stream_sid": {streamSid}, "ticket": {ticket}}
 
+		w.Header().Set("Cache-Control", "no-store")
 		writeJSON(w, http.StatusOK, map[string]any{
 			"mode":             "web-sim",
 			"stream_sid":       streamSid,
-			"media_stream_url": fmt.Sprintf("/media-stream?stream_sid=%s", streamSid),
+			"campaign_id":      body.CampaignID,
+			"client_reference": body.ClientReference,
+			"result_url":       fmt.Sprintf("/api/web-sim/%s/results", streamSid),
+			"media_stream_url": "/media-stream?" + query.Encode(),
 			"monitor_url":      fmt.Sprintf("/ws/monitor/%s", streamSid),
+			"expires_in":       int(dial.WebSimTicketTTL.Seconds()),
 		})
 	}
 }

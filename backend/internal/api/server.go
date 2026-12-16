@@ -28,6 +28,7 @@ import (
 
 // Server holds shared dependencies for all REST handlers.
 type Server struct {
+	webSimSessions    webSimSessionStore
 	db                *db.DB
 	cfg               *config.Config
 	logger            *zap.Logger
@@ -344,6 +345,8 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 
 	// ── External / partner transcript export ─────────────────────────────────
 	mux.HandleFunc("GET /api/external/transcripts", s.requireAPIKeyOrAuth(s.getExternalTranscripts))
+	mux.HandleFunc("GET /api/web-sim/{stream_sid}/result", s.requireAPIKeyOrAuth(s.getWebSimResult))
+	mux.HandleFunc("GET /api/web-sim/{stream_sid}/results", s.requireAPIKeyOrAuth(s.getWebSimResult))
 
 	// ── Transcript review ─────────────────────────────────────────────────────
 	mux.HandleFunc("GET /api/transcripts/{id}/review", auth(s.getTranscriptReview))

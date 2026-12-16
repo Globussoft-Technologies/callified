@@ -347,6 +347,10 @@ func (s *Server) uploadRecording(w http.ResponseWriter, r *http.Request) {
 
 	leadIDStr := r.FormValue("lead_id")
 	streamSid := strings.TrimSpace(r.FormValue("stream_sid"))
+	if strings.HasPrefix(streamSid, "web_sim_api_") {
+		writeError(w, http.StatusBadRequest, "Demo audio is recorded server-side; use the session results recording_url")
+		return
+	}
 	if len(streamSid) > 255 {
 		writeError(w, http.StatusBadRequest, "stream_sid too long")
 		return

@@ -95,6 +95,9 @@ func New(dsn string) (*DB, error) {
 	if err := d.EnsureAPIKeysTable(); err != nil {
 		return nil, fmt.Errorf("db.New: ensure API keys table: %w", err)
 	}
+	if err := d.EnsureWebSimSessionsTable(); err != nil {
+		return nil, fmt.Errorf("db.New: ensure web-sim sessions table: %w", err)
+	}
 	return d, nil
 }
 

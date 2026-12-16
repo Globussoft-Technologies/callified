@@ -32,6 +32,8 @@ type CallSession struct {
 	Provider          string
 	IsExotel          bool
 	IsWebSim          bool
+	VerifiedWebSim    bool // API-created session; identity is fixed by its signed ticket
+	ClientReference   string
 	IsInbound         bool
 	IsReceptionistSim bool
 	GeminiLive        bool
@@ -366,10 +368,20 @@ func (s *CallSession) BroadcastAudio(role, payloadB64, format string) {
 	if err != nil {
 		return
 	}
-	s.monitorMu.RLock()
-	defer s.monitorMu.RUnlock()
+	s.broadcastToMonitors(msg)
+}
+
+// Gorilla permits one writer per socket. Customer audio, AI audio and
+// transcripts arrive concurrently, so the monitor read lock is not enough.
+func (s *CallSession) broadcastToMonitors(msg []byte) {
+	s.monitorMu.Lock()
+	defer s.monitorMu.Unlock()
 	for conn := range s.monitorConns {
-		conn.WriteMessage(websocket.TextMessage, msg) //nolint:errcheck
+		_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+		if err := conn.WriteMessage(websocket.TextMessage, msg); err != nil {
+			delete(s.monitorConns, conn)
+			_ = conn.Close()
+		}
 	}
 }
 
@@ -393,13 +405,9 @@ func (s *CallSession) BroadcastTranscript(role, text string) {
 	if err != nil {
 		return
 	}
-	s.monitorMu.RLock()
-	for conn := range s.monitorConns {
-		conn.WriteMessage(websocket.TextMessage, msg) //nolint:errcheck
-	}
-	s.monitorMu.RUnlock()
+	s.broadcastToMonitors(msg)
 	if s.IsWebSim && s.WS != nil {
-		s.WS.WriteMessage(websocket.TextMessage, msg) //nolint:errcheck
+		_ = s.SendText(msg)
 	}
 }
 

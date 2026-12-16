@@ -1,5 +1,7 @@
 package db
 
+import "encoding/json"
+
 // Webhook mirrors the webhooks table.
 type Webhook struct {
 	ID        int64  `json:"id"`
@@ -26,6 +28,14 @@ func (d *DB) CreateWebhook(orgID int64, url, event, secretKey string) (int64, er
 	res, err := d.pool.Exec(
 		`INSERT INTO webhooks (org_id, url, event, secret_key, active) VALUES (?,?,?,?,1)`,
 		orgID, url, event, nullString(secretKey))
+	// Migrated Python databases retain required events/secret/is_active fields
+	// alongside the Go columns. Populate both representations on those schemas.
+	if isMySQLError(err, 1364) {
+		events, _ := json.Marshal([]string{event})
+		res, err = d.pool.Exec(
+			`INSERT INTO webhooks (org_id,url,event,secret_key,active,events,secret,is_active) VALUES (?,?,?,?,1,?,?,1)`,
+			orgID, url, event, nullString(secretKey), string(events), secretKey)
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -119,5 +129,10 @@ func (d *DB) LogWebhookDelivery(webhookID int64, event string, statusCode int, r
 	_, err := d.pool.Exec(
 		`INSERT INTO webhook_logs (webhook_id, event, status_code, response) VALUES (?,?,?,?)`,
 		webhookID, event, statusCode, nullString(response))
+	if isMySQLError(err, 1364) {
+		_, err = d.pool.Exec(
+			`INSERT INTO webhook_logs (webhook_id,event,status_code,response,payload,response_status,response_body) VALUES (?,?,?,?,JSON_OBJECT(),?,?)`,
+			webhookID, event, statusCode, nullString(response), statusCode, response)
+	}
 	return err
 }
