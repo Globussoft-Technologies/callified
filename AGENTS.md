@@ -38,7 +38,7 @@ callified-ai-dailer/
 │   ├── go.mod / go.sum           # Go module: github.com/globussoft/callified-backend
 │   └── .env.example              # Backend environment template
 ├── docker-compose.yml            # Full-stack local deployment
-├── docker-compose.override.yml   # Dev-mode hot reload override
+├── docker-compose.dev.yml        # Opt-in dev-mode hot reload override
 ├── Dockerfile.rag                # RAG microservice image
 ├── requirements.rag.txt          # RAG-only Python dependencies
 ├── rag.py                        # FAISS ingestion/retrieval core
@@ -165,7 +165,7 @@ cp backend/.env.example backend/.env
 docker compose up --build
 
 # Dev mode (Vite HMR on :5173, RAG hot reload)
-docker compose up --build
+docker compose -f docker-compose.yml -f docker-compose.dev.yml up --build
 # open http://localhost:5173
 
 # Rebuild only the Go service after code changes

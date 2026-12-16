@@ -14,7 +14,7 @@
 #   docker compose up --build
 #
 # Development (Vite HMR on :5173, override replaces nginx with hot-reload):
-#   docker compose up --build           # docker-compose.override.yml auto-loaded
+#   docker compose -f docker-compose.yml -f docker-compose.dev.yml up --build
 #
 # Rebuild only the Go service:
 #   docker compose up -d --no-deps --build go-audio
@@ -87,7 +87,7 @@ services:
   # from /app/frontend/dist and reverse-proxies /api/, /ws/, /wa/webhook/ etc.
   # to go-audio:8001. See nginx/callified-docker.conf for the full config.
   #
-  # Development: docker-compose.override.yml replaces this with a Vite HMR
+  # Development: opt in to docker-compose.dev.yml for a Vite HMR
   # server on port 5173 — you don't need to rebuild on every source change.
   frontend:
     build:
