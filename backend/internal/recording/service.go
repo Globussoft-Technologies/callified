@@ -23,20 +23,21 @@ import (
 
 // SaveRequest contains all data needed to save and analyze one call.
 type SaveRequest struct {
-	StreamSid   string
-	CallSid     string
-	LeadID      int64
-	CampaignID  int64
-	OrgID       int64
-	UserID      int64
-	LeadPhone   string
-	AgentName   string
-	TTSLanguage string // language the call was synthesised in (hi/mr/bn/gu/pa/ta/te/kn/ml/en)
-	ChatHistory []llm.ChatMessage
-	DurationS   float32
-	StereoWav   []byte // nil → no server-side recording
-	GeminiLive  bool   // verify Live customer transcripts against recorded audio
-	IsManual    bool   // human agent and customer audio, without live AI turns
+	ClientReference string
+	StreamSid       string
+	CallSid         string
+	LeadID          int64
+	CampaignID      int64
+	OrgID           int64
+	UserID          int64
+	LeadPhone       string
+	AgentName       string
+	TTSLanguage     string // language the call was synthesised in (hi/mr/bn/gu/pa/ta/te/kn/ml/en)
+	ChatHistory     []llm.ChatMessage
+	DurationS       float32
+	StereoWav       []byte // nil → no server-side recording
+	GeminiLive      bool   // verify Live customer transcripts against recorded audio
+	IsManual        bool   // human agent and customer audio, without live AI turns
 	// SkipCredits=true: do not deduct this call from the org's prepaid balance.
 	SkipCredits bool
 	// UserEmail is the agent/admin who initiated the call; recordings are saved
@@ -55,6 +56,7 @@ type uploader interface {
 }
 
 type Service struct {
+	demoStore  webSimDemoStore
 	database   *db.DB
 	llm        *llm.Provider
 	dispatcher *webhook.Dispatcher
@@ -91,6 +93,10 @@ func (s *Service) SetNASUploader(u uploader) { s.nas = u }
 func (s *Service) SaveAndAnalyze(ctx context.Context, req SaveRequest) {
 	// Use a background context so cleanup isn't cancelled when the WS connection closes.
 	ctx = context.Background()
+	if strings.HasPrefix(req.StreamSid, "web_sim_api_") {
+		s.saveWebSimDemo(ctx, req)
+		return
+	}
 
 	// Deduct call duration from the org's prepaid credit balance.
 	// Skipped automatically for web-sim calls (CallSid == "") so only real
@@ -364,18 +370,20 @@ func (s *Service) SaveAndAnalyze(ctx context.Context, req SaveRequest) {
 		}
 	}
 
-	// 7. Fire call.completed webhook.
+	// 7. Persist exact-session results before delivering the completion event.
+	completion := map[string]any{
+		"transcript_id":      transcriptID,
+		"lead_id":            req.LeadID,
+		"campaign_id":        req.CampaignID,
+		"duration_s":         req.DurationS,
+		"sentiment":          review.Sentiment,
+		"appointment_booked": review.AppointmentBooked,
+		"call_outcome":       review.CallOutcome,
+		"disposition":        effectiveDispositionCode(disposition),
+	}
+
 	if s.dispatcher != nil {
-		s.dispatcher.Dispatch(ctx, req.OrgID, "call.completed", map[string]any{
-			"transcript_id":      transcriptID,
-			"lead_id":            req.LeadID,
-			"campaign_id":        req.CampaignID,
-			"duration_s":         req.DurationS,
-			"sentiment":          review.Sentiment,
-			"appointment_booked": review.AppointmentBooked,
-			"call_outcome":       review.CallOutcome,
-			"disposition":        effectiveDispositionCode(disposition),
-		})
+		s.dispatcher.Dispatch(ctx, req.OrgID, "call.completed", completion)
 	}
 
 	// 8. Send WA appointment confirmation if appointment was booked.

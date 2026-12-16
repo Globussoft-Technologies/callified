@@ -122,6 +122,9 @@ func New(dsn string) (*DB, error) {
 	if _, err := d.pool.Exec(`DELETE a FROM account_usernames a WHERE ` + staleUsernamePredicate); err != nil {
 		return nil, fmt.Errorf("db.New: release stale usernames: %w", err)
 	}
+	if err := d.EnsureWebSimSessionsTable(); err != nil {
+		return nil, fmt.Errorf("db.New: ensure web-sim sessions table: %w", err)
+	}
 	return d, nil
 }
 
