@@ -13,7 +13,7 @@ import (
 func expectCallCreditLock(mock sqlmock.Sqlmock, balance int64, rate int) {
 	mock.ExpectQuery("SELECT EXISTS").WithArgs(int64(7)).WillReturnRows(sqlmock.NewRows([]string{"enabled"}).AddRow(false))
 	mock.ExpectBegin()
-	mock.ExpectExec("INSERT IGNORE INTO org_credits").WithArgs(int64(7), DefaultRatePerMinPaise).WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectExec("INSERT INTO org_credits .*ON DUPLICATE KEY UPDATE").WithArgs(int64(7), DefaultRatePerMinPaise).WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectQuery("SELECT balance_paise,.*FOR UPDATE").WithArgs(DefaultRatePerMinPaise, int64(7)).
 		WillReturnRows(sqlmock.NewRows([]string{"balance", "rate"}).AddRow(balance, rate))
 }
@@ -110,7 +110,7 @@ func TestAddCreditsPaysOutstandingBalance(t *testing.T) {
 	defer pool.Close()
 	d := &DB{pool: pool}
 	mock.ExpectBegin()
-	mock.ExpectExec("INSERT IGNORE INTO org_credits").WithArgs(int64(7), DefaultRatePerMinPaise).WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectExec("INSERT INTO org_credits .*ON DUPLICATE KEY UPDATE").WithArgs(int64(7), DefaultRatePerMinPaise).WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectExec("UPDATE org_credits SET balance_paise = balance_paise \\+").WithArgs(int64(300), int64(7)).WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectQuery("SELECT balance_paise,").WithArgs(DefaultRatePerMinPaise, int64(7)).WillReturnRows(sqlmock.NewRows([]string{"balance", "rate"}).AddRow(-100, 500))
 	mock.ExpectExec("INSERT INTO credit_transactions").WithArgs(int64(7), int64(300), int64(-100), "purchase", "payment-1", 500, nil).WillReturnResult(sqlmock.NewResult(1, 1))

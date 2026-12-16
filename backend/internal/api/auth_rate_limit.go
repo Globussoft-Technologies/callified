@@ -1,8 +1,8 @@
 package api
 
 import (
-	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -122,20 +122,20 @@ func loginRateLimitEmailKey(email string) string {
 	return "email:" + email
 }
 
-func loginClientIP(r *http.Request) string {
-	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-		if first := strings.TrimSpace(strings.Split(xff, ",")[0]); first != "" {
-			return first
+func (s *Server) loginClientIP(r *http.Request) string {
+	remote := strings.TrimSpace(r.RemoteAddr)
+	peer, err := netip.ParseAddrPort(remote)
+	if err != nil {
+		return remote
+	}
+	ip := peer.Addr().Unmap()
+	// Nginx overwrites X-Real-IP; the incoming X-Forwarded-For list is not trusted.
+	if ip.IsLoopback() || (ip.IsPrivate() && s.cfg != nil && s.cfg.LoginTrustPrivateProxy) {
+		if forwarded, err := netip.ParseAddr(strings.TrimSpace(r.Header.Get("X-Real-IP"))); err == nil && forwarded.Zone() == "" {
+			return forwarded.Unmap().String()
 		}
 	}
-	if xrip := strings.TrimSpace(r.Header.Get("X-Real-IP")); xrip != "" {
-		return xrip
-	}
-	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
-	if err == nil && host != "" {
-		return host
-	}
-	return strings.TrimSpace(r.RemoteAddr)
+	return ip.String()
 }
 
 func writeLoginRateLimitError(w http.ResponseWriter, retryAfter time.Duration) {

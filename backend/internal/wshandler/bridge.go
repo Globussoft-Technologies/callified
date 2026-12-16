@@ -138,6 +138,13 @@ func (h *Handler) ServeAgent(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Invalid browser call ticket", http.StatusForbidden)
 		return
 	}
+	if !h.allowOrganizationSocket(w, r, claims.OrgID) {
+		return
+	}
+	if !h.userSessionValid(r.Context(), claims.ActorID, claims.SessionVersion) {
+		http.Error(w, "Revoked browser call ticket", http.StatusForbidden)
+		return
+	}
 
 	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
@@ -145,6 +152,7 @@ func (h *Handler) ServeAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer conn.Close()
+	defer h.watchUserSocket(r.Context(), conn, 0, claims.ActorID, claims.SessionVersion)()
 
 	send := func(v any) {
 		b, _ := json.Marshal(v)

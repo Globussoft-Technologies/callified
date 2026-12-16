@@ -95,12 +95,21 @@ var ErrCallHours = fmt.Errorf("outside TRAI calling hours (9 AM – 9 PM)")
 // dial we can't bill the customer for.
 var ErrInsufficientCredits = fmt.Errorf("Credits exhausted")
 
+var ErrOrganizationSuspended = fmt.Errorf("organization suspended")
+
 // Initiate performs the full dial sequence for one lead.
 // Returns the carrier-issued call SID plus nil on successful dial initiation
 // (not call completion). The call_sid lets callers index the call for later
 // lookup — e.g., the manual-call REST endpoint returns it so external clients
 // can open /ws/monitor/{call_sid} before the media stream connects.
 func (i *Initiator) Initiate(ctx context.Context, data CallData) (string, error) {
+	suspended, err := i.db.IsOrganizationSuspended(ctx, data.OrgID)
+	if err != nil {
+		return "", fmt.Errorf("check organization status: %w", err)
+	}
+	if suspended {
+		return "", ErrOrganizationSuspended
+	}
 	// 1. DND check
 	isDND, err := i.db.IsDNDNumber(data.OrgID, data.LeadPhone)
 	if err != nil {

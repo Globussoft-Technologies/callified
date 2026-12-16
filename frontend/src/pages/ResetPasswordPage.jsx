@@ -1,21 +1,23 @@
-import React, { useState } from 'react';
-import { useSearchParams, useNavigate } from 'react-router-dom';
+import React, { useRef, useState } from 'react';
+import { useLocation, useSearchParams, useNavigate } from 'react-router-dom';
 import { API_URL } from '../constants/api';
-import { validatePasswordFull } from '../utils/passwordPolicy';
 
 export default function ResetPasswordPage() {
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
-  const token = searchParams.get('token');
+  const { hash } = useLocation();
+  const token = new URLSearchParams(hash.slice(1)).get('token') ?? searchParams.get('token');
 
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
   const [loading, setLoading] = useState(false);
+  const submitting = useRef(false);
 
   const handleSubmit = async (e) => {
     e.preventDefault();
+    if (submitting.current) return;
     setError(''); setSuccess('');
 
     if (newPassword.length < 8) {
@@ -24,9 +26,10 @@ export default function ResetPasswordPage() {
     }
     if (newPassword !== confirmPassword) {
       setError('Passwords do not match');
-      setLoading(false);
       return;
     }
+    submitting.current = true;
+    setLoading(true);
     try {
       const res = await fetch(`${API_URL}/auth/reset-password`, {
         method: 'POST',
@@ -34,12 +37,14 @@ export default function ResetPasswordPage() {
         body: JSON.stringify({ token, new_password: newPassword }),
       });
       const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || 'Reset failed');
+      if (!res.ok) throw new Error(data.error || data.detail || 'Reset failed');
       setSuccess(data.message);
     } catch (err) {
       setError(err.message);
+    } finally {
+      submitting.current = false;
+      setLoading(false);
     }
-    setLoading(false);
   };
 
   return (
@@ -64,7 +69,7 @@ export default function ResetPasswordPage() {
             </div>
           ) : success ? (
             <div style={{textAlign: 'center'}}>
-              <div style={{background: 'rgba(34,197,94,0.15)', border: '1px solid rgba(34,197,94,0.3)', borderRadius: '8px', padding: '10px 14px', marginBottom: '1rem', color: '#86efac', fontSize: '0.9rem'}}>
+              <div role="status" style={{background: 'rgba(34,197,94,0.15)', border: '1px solid rgba(34,197,94,0.3)', borderRadius: '8px', padding: '10px 14px', marginBottom: '1rem', color: '#86efac', fontSize: '0.9rem'}}>
                 {success}
               </div>
               <button onClick={() => navigate('/')}
@@ -76,19 +81,19 @@ export default function ResetPasswordPage() {
           ) : (
             <>
               {error && (
-                <div style={{background: 'rgba(239,68,68,0.15)', border: '1px solid rgba(239,68,68,0.3)', borderRadius: '8px', padding: '10px 14px', marginBottom: '1rem', color: '#fca5a5', fontSize: '0.85rem'}}>
+                <div role="alert" style={{background: 'rgba(239,68,68,0.15)', border: '1px solid rgba(239,68,68,0.3)', borderRadius: '8px', padding: '10px 14px', marginBottom: '1rem', color: '#fca5a5', fontSize: '0.85rem'}}>
                   {error}
                 </div>
               )}
-              <form onSubmit={handleSubmit}>
+              <form onSubmit={handleSubmit} aria-busy={loading}>
                 <div className="form-group">
-                  <label>New Password</label>
-                  <input className="form-input" type="password" placeholder="Enter new password" required minLength={8} maxLength={128}
+                  <label htmlFor="reset-new-password">New Password</label>
+                  <input id="reset-new-password" className="form-input" type="password" autoComplete="new-password" disabled={loading} placeholder="Enter new password" required minLength={8} maxLength={128}
                     value={newPassword} onChange={e => setNewPassword(e.target.value)} />
                 </div>
                 <div className="form-group">
-                  <label>Confirm Password</label>
-                  <input className="form-input" type="password" placeholder="Confirm new password" required minLength={8} maxLength={128}
+                  <label htmlFor="reset-confirm-password">Confirm Password</label>
+                  <input id="reset-confirm-password" className="form-input" type="password" autoComplete="new-password" disabled={loading} placeholder="Confirm new password" required minLength={8} maxLength={128}
                     value={confirmPassword} onChange={e => setConfirmPassword(e.target.value)} />
                 </div>
                 <button type="submit" className="btn-primary" disabled={loading}

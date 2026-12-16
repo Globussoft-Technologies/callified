@@ -29,8 +29,10 @@ type Config struct {
 	JWTSecret string `env:"JWT_SECRET_KEY"`
 
 	// Subscription management
-	SuperAdminEmail string `env:"SUPER_ADMIN_EMAIL" envDefault:""`                     // Email allowed to manage subscriptions
-	SupportEmail    string `env:"SUPPORT_EMAIL"     envDefault:"support@callified.ai"` // Shown on subscription renewal prompts
+	SuperAdminEmail               string `env:"SUPER_ADMIN_EMAIL" envDefault:""` // Email allowed to manage subscriptions
+	LoginTrustPrivateProxy        bool   `env:"LOGIN_TRUST_PRIVATE_PROXY" envDefault:"false"`
+	SuperAdminEnableEmptyOrgPurge bool   `env:"SUPERADMIN_ENABLE_EMPTY_ORG_PURGE" envDefault:"false"`
+	SupportEmail                  string `env:"SUPPORT_EMAIL"     envDefault:"support@callified.ai"` // Shown on subscription renewal prompts
 
 	// LLM providers (Phase 0)
 	GeminiAPIKey                  string `env:"GEMINI_API_KEY"`

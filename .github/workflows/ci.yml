@@ -61,6 +61,8 @@ jobs:
           node-version: '20'
       - name: Install dependencies
         run: cd frontend && npm ci
+      - name: Test trial form retries
+        run: node --test website/trial.test.cjs
       - name: Build
         run: cd frontend && npm run build
       - name: Check bundle size

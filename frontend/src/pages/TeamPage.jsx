@@ -58,7 +58,7 @@ export default function TeamPage({ apiFetch, API_URL }) {
   const [pendingInvites, setPendingInvites] = useState([]);
   const [loading, setLoading] = useState(true);
   const [showInvite, setShowInvite] = useState(false);
-  const [inviteForm, setInviteForm] = useState({ email: '', full_name: '', password: '', role: 'Agent' });
+  const [inviteForm, setInviteForm] = useState({ email: '', username: '', full_name: '', password: '', role: 'Agent' });
   const [inviteError, setInviteError] = useState('');
   const [inviteSuccess, setInviteSuccess] = useState('');
   const [inviteLoading, setInviteLoading] = useState(false);
@@ -229,7 +229,7 @@ export default function TeamPage({ apiFetch, API_URL }) {
 
   const closeInvite = () => {
     setShowInvite(false);
-    setInviteForm({ email: '', full_name: '', password: '', role: 'Agent' });
+    setInviteForm({ email: '', username: '', full_name: '', password: '', role: 'Agent' });
     setInviteError('');
     setInviteSuccess('');
   };
@@ -248,7 +248,7 @@ export default function TeamPage({ apiFetch, API_URL }) {
       const data = await res.json().catch(() => ({}));
       if (res.ok) {
         setInviteSuccess(data.message || `Team member ${inviteForm.email} created.`);
-        setInviteForm({ email: '', full_name: '', password: '', role: 'Agent' });
+        setInviteForm({ email: '', username: '', full_name: '', password: '', role: 'Agent' });
         fetchTeam();
       } else {
         setInviteError(data.error || data.detail || 'Failed to send invite');
@@ -617,6 +617,8 @@ export default function TeamPage({ apiFetch, API_URL }) {
                   onChange={e => setInviteForm({ ...inviteForm, email: e.target.value })}
                   style={inputStyle}
                 />
+                <input style={inputStyle} aria-label="Username (optional)" placeholder="Username (optional)" maxLength={32}
+                  value={inviteForm.username || ''} onChange={e => setInviteForm({ ...inviteForm, username: e.target.value })} />
                 <PasswordInput
                   placeholder="Password"
                   required
@@ -981,7 +983,7 @@ export default function TeamPage({ apiFetch, API_URL }) {
                         <span style={{ marginLeft: 8, fontSize: 11, color: T.accent, fontWeight: 600 }}>(you)</span>
                       )}
                     </td>
-                    <td style={rowTd}>{m.email}</td>
+                    <td style={rowTd}>{m.email}{m.username && <div style={{ fontSize: 12, color: T.muted }}>Username: {m.username}</div>}</td>
                     <td style={rowTd}>
                       <AppSelect
                         value={m.role}
