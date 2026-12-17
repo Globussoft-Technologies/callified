@@ -6,8 +6,26 @@ import (
 	"strings"
 	"testing"
 
+	conversationprompt "github.com/globussoft/callified-backend/internal/prompt"
 	"github.com/stretchr/testify/assert"
 )
+
+func TestLiveSetupRetainsManualNoteFollowUpsAndQuestionLimits(t *testing.T) {
+	flow := "Ask only these questions: quantity and location. No additional questions."
+	notes := "Reference notes:\nAluminium windows are available with sound-insulating glass."
+	client := New(Config{
+		Model: "test", Voice: "Kore", Language: "en",
+		SystemPrompt: flow + "\n" + notes + conversationprompt.ConversationGuidance,
+	}, Callbacks{})
+	setup := client.setupMessage()["setup"].(map[string]any)
+	parts := setup["systemInstruction"].(map[string]any)["parts"].([]map[string]string)
+	got := parts[0]["text"]
+	assert.Contains(t, got, flow)
+	assert.Contains(t, got, notes)
+	assert.Equal(t, 1, strings.Count(got, "MANUAL-NOTE FOLLOW-UPS"))
+	assert.Contains(t, got, "QUESTION RESTRICTIONS")
+	assert.Contains(t, got, "take precedence over permission to generate follow-ups")
+}
 
 func TestSetupEnablesNativeLiveAudioFeatures(t *testing.T) {
 	client := New(Config{
@@ -29,6 +47,7 @@ func TestSetupEnablesNativeLiveAudioFeatures(t *testing.T) {
 	assert.Contains(t, setup, `"contextWindowCompression":{"slidingWindow":{}}`)
 	assert.Contains(t, setup, `"sessionResumption":{}`)
 	assert.Contains(t, setup, `"complete_call"`)
+	assert.Contains(t, setup, `"conversation_completed"`)
 	assert.Contains(t, setup, `"search_product_knowledge"`)
 	assert.Contains(t, setup, `"switch_language"`)
 	assert.Contains(t, setup, `"language_code"`)
@@ -49,11 +68,13 @@ Example: Thank you. [hangup]`
 	assert.Contains(t, got, "You are a helpful sales agent.")
 	assert.Contains(t, got, "Keep answers short.")
 	assert.Contains(t, got, "call complete_call")
-	assert.Contains(t, got, "same unanswered CALL FLOW step")
-	assert.Contains(t, got, "Never reveal or discuss Gemini")
+	assert.Contains(t, got, "do not automatically repeat the previous question")
+	assert.Contains(t, got, "## ADAPTIVE CONVERSATION POLICY")
+	assert.Contains(t, got, "Do not volunteer technical implementation details")
 	assert.Contains(t, got, "Collect both a customer-provided day/date and an exact clock time")
 	assert.Contains(t, got, "ask only for the missing detail")
-	assert.Contains(t, got, "Do not ask for an additional yes/okay confirmation")
+	assert.Contains(t, got, "Do not force an extra confirmation")
+	assert.Contains(t, got, "Having a date and time does not by itself mean the conversation is finished")
 }
 
 func TestBuildLiveSystemPromptMakesGeminiSpeakLegacyTTSGreeting(t *testing.T) {
@@ -67,6 +88,21 @@ func TestBuildLiveSystemPromptMakesGeminiSpeakLegacyTTSGreeting(t *testing.T) {
 	assert.Contains(t, got, "There is no separate TTS greeting in a Gemini Live call")
 	assert.Contains(t, got, "translate it naturally into CURRENT_REPLY_LANGUAGE")
 	assert.NotContains(t, got, "verbatim")
+}
+
+func TestLiveConversationPolicyRetainsLongInterviewMaterial(t *testing.T) {
+	// This checks prompt transport and conflicting controls, not model quality.
+	reference := strings.Repeat("Reference: Go payment retries and idempotency.\n", 1500) + "FINAL_PAGE_REQUIREMENT"
+	base := "Interview the candidate's backend experience.\n" + reference
+	first := buildLiveSystemPrompt(base, "en")
+	second := buildLiveSystemPrompt(first, "en")
+	for _, got := range []string{first, second} {
+		assert.Contains(t, got, reference)
+		assert.Equal(t, 1, strings.Count(got, "## ADAPTIVE CONVERSATION POLICY"))
+		assert.NotContains(t, got, "Do not advance until the customer clearly answers the current step")
+		assert.NotContains(t, got, "same unanswered CALL FLOW step")
+		assert.Contains(t, got, "ask a relevant follow-up such as how they handled retries")
+	}
 }
 
 func TestRequestResponseUsesBoundedLiveControlQueue(t *testing.T) {
@@ -218,6 +254,14 @@ func TestLiveProductOpeningAllowsTranslation(t *testing.T) {
 	assert.Contains(t, got, "Questions inside it are rhetorical until the opening is complete")
 	assert.Contains(t, got, "If the customer interrupts, address their response naturally")
 	assert.Contains(t, got, "translating naturally if needed")
+}
+
+func TestLiveKeepsProductFollowUpOffDespiteGenericGuidance(t *testing.T) {
+	setting := "## PRODUCT FOLLOW-UP SETTING\nOFF: Ask only questions specified in the configured call flow."
+	got := buildLiveSystemPrompt("Call flow: ask quantity and location.\n"+setting+conversationprompt.ConversationGuidance, "en")
+	assert.Contains(t, got, setting)
+	assert.Contains(t, got, "When that setting is OFF, its restriction overrides")
+	assert.Equal(t, 1, strings.Count(got, "## ADAPTIVE CONVERSATION POLICY"))
 }
 
 func TestEnglishCustomGreetingUsesHindiCampaignLanguage(t *testing.T) {
