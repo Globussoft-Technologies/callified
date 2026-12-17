@@ -10,6 +10,7 @@ import { LEAD_STATUSES } from '../../constants/leadStatuses';
 import { isAdmin, isAgent, isExecutive } from '../../utils/roles';
 import AppSelect from '../common/AppSelect';
 import CampaignVoiceSettings from './CampaignVoiceSettings';
+import CampaignDemoCall from './CampaignDemoCall';
 import CampaignDetailTabs from './CampaignDetailTabs';
 import DispositionSettingsModal from './DispositionSettingsModal';
 import CampaignSummary from './CampaignSummary';
@@ -1580,6 +1581,7 @@ export default function CampaignDetail({
           </span>
         )}
         {statusBadge(selectedCampaign.status)}
+        {selectedCampaign.channel !== 'whatsapp' && !hideAiFeatures && hasPermission('calls.browser_call') && <CampaignDemoCall key={selectedCampaign.id} campaign={selectedCampaign} disabled={!!browserCallLead || browserCallDialing || !!webCallActive} />}
         {canEditCampaign && (
           <button onClick={() => handleEditCampaign(selectedCampaign)}
             style={{ background: 'rgba(245,158,11,0.08)', border: `1px solid rgba(245,158,11,0.3)`, color: '#92400e', borderRadius: 8, padding: '5px 14px', cursor: 'pointer', fontSize: 12, fontWeight: 600, fontFamily: T.font }}>
