@@ -55,9 +55,8 @@ func (s *Service) saveWebSimDemo(ctx context.Context, req SaveRequest) {
 	if len(req.StereoWav) > 0 {
 		if history, err := s.transcribeCallAudio(ctx, req.StereoWav, false); err == nil && len(history) > 0 {
 			transcriptJSON, _ = historyToTranscript(history)
-			if len(req.ChatHistory) == 0 {
-				req.ChatHistory = history
-			}
+			// Score and summarize the same verified conversation returned by results.
+			req.ChatHistory = history
 		} else if err != nil {
 			s.log.Warn("demo: audio transcription failed; retaining live text", zap.Error(err))
 		}
@@ -81,7 +80,7 @@ func (s *Service) saveWebSimDemo(ctx context.Context, req SaveRequest) {
 	if s.llm != nil && userTurns > 0 {
 		// Default analysis options avoid the normal accessor's automatic campaign
 		// configuration seeding. A demo must not write production configuration.
-		if a, err := s.analyzeCall(ctx, req.ChatHistory, db.DefaultDispositionOptions()); err == nil {
+		if a, err := s.analyzeCallWithPrompt(ctx, req.ChatHistory, db.DefaultDispositionOptions(), demoAnalysisSystemPrompt, 2400); err == nil {
 			review.QualityScore, review.Sentiment, review.AppointmentBooked = a.QualityScore, a.Sentiment, a.AppointmentBooked
 			review.CallOutcome, review.FailureReason = a.CallOutcome, a.FailureReason
 			review.WhatWentWell, review.WhatWentWrong, review.Summary = a.WhatWentWell, a.WhatWentWrong, a.Summary

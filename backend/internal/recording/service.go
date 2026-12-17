@@ -569,6 +569,15 @@ The transcript may be in any language (Telugu, Hindi, English, etc.); ALWAYS wri
 Return ONLY valid JSON. No markdown, no explanation. Keep each string under 240 chars.`
 
 func (s *Service) analyzeCall(ctx context.Context, history []llm.ChatMessage, options []db.DispositionOption) (*analysis, error) {
+	return s.analyzeCallWithPrompt(ctx, history, options, analysisSystemPrompt, 1500)
+}
+
+// Demo analysis retains the dial scoring rules while allowing a complete narrative.
+const demoAnalysisSystemPrompt = analysisSystemPrompt + `
+
+DEMO REPORT SUMMARY OVERRIDE: The summary field is exempt from the 240-character limit above. Write a detailed, factual account in 2-3 short paragraphs (roughly 100-180 words when supported by the conversation; up to 1800 characters). Cover the reason for the call, customer needs and questions, agent answers, concerns or objections, the final decision, and agreed next steps including any explicitly confirmed appointment details. Clearly distinguish an agent proposal from a customer agreement. For a short or incomplete call, report only what occurred; do not pad, repeat, invent details, or claim unspoken objections. Other fields and scoring rules remain unchanged. Return the same JSON fields.`
+
+func (s *Service) analyzeCallWithPrompt(ctx context.Context, history []llm.ChatMessage, options []db.DispositionOption, systemPrompt string, maxTokens int32) (*analysis, error) {
 	transcript := formatTranscript(history)
 	allowed := make([]string, 0, len(options))
 	for _, option := range options {
@@ -583,7 +592,7 @@ func (s *Service) analyzeCall(ctx context.Context, history []llm.ChatMessage, op
 	// post-call analysis to fail JSON parsing → all reviews saved with
 	// quality_score=0, sentiment="neutral" defaults. Issue: empty insight
 	// columns in the Call Insights tab.
-	raw, err := s.llm.GenerateResponse(ctx, analysisSystemPrompt, []llm.ChatMessage{userMsg}, 1500)
+	raw, err := s.llm.GenerateResponse(ctx, systemPrompt, []llm.ChatMessage{userMsg}, maxTokens)
 	if err != nil {
 		return nil, err
 	}
