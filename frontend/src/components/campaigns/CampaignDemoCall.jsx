@@ -241,7 +241,7 @@ export default function CampaignDemoCall({ campaign, disabled }) {
           </div>
         </section>}
             {resultTab === 'transcript' && turns.length === 0 && <p className="campaign-demo-empty">No conversation was captured.</p>}
-            {resultTab === 'recording' && <section className="campaign-demo-section"><h3>Call recording</h3>{result.recording_available && result.recording_url ? <AuthAudio src={result.recording_url} /> : <p className="campaign-demo-empty">No recording available.</p>}</section>}
+            {resultTab === 'recording' && <section className="campaign-demo-section"><h3>Call recording</h3>{result.recording_available && result.recording_url ? <AuthAudio src={result.recording_url} showLoading /> : <p className="campaign-demo-empty">No recording available.</p>}</section>}
           </div>
         </div>}
 
