@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Alert, Button, Modal } from 'antd';
-import { AudioMutedOutlined, AudioOutlined, ExperimentOutlined, LoadingOutlined, PhoneOutlined } from '@ant-design/icons';
+import { AudioMutedOutlined, AudioOutlined, ExperimentOutlined, LoadingOutlined, PhoneOutlined, CheckCircleOutlined, FileTextOutlined, SoundOutlined } from '@ant-design/icons';
 import { useAuth } from '../../contexts/AuthContext';
 import AuthAudio from '../AuthAudio';
 import './CampaignDemoCall.css';
@@ -17,6 +17,7 @@ export default function CampaignDemoCall({ campaign, disabled }) {
   const [muted, setMuted] = useState(false);
   const [startedAt, setStartedAt] = useState(null);
   const [elapsed, setElapsed] = useState(0);
+  const [resultTab, setResultTab] = useState('analysis');
   const resources = useRef({});
   const generation = useRef(0);
   const busy = ['connecting', 'active', 'processing'].includes(phase);
@@ -58,7 +59,7 @@ export default function CampaignDemoCall({ campaign, disabled }) {
         const data = await response.json();
         if (generation.current !== id) return;
         if (!response.ok) throw new Error(data.error || 'Could not retrieve demo results.');
-        if (data.ready) { setResult(data); setPhase('finished'); return; }
+        if (data.ready) { setResult(data); setResultTab('analysis'); setPhase('finished'); return; }
         if (['failed', 'expired'].includes(data.status)) throw new Error(data.error || 'Demo could not be completed.');
         await new Promise(resolve => setTimeout(resolve, 2000));
       }
@@ -166,22 +167,44 @@ export default function CampaignDemoCall({ campaign, disabled }) {
     }
   };
 
-  const close = () => { generation.current++; release(); setOpen(false); setPhase('idle'); };
+  const close = () => {
+    generation.current++;
+    release();
+    setOpen(false);
+    setPhase('idle');
+    setError('');
+    setTranscript([]);
+    setResult(null);
+    setResultUrl('');
+    setMuted(false);
+    setStartedAt(null);
+    setElapsed(0);
+    setResultTab('analysis');
+  };
   const status = { idle: 'Ready to call', connecting: 'Connecting', active: 'Connected', processing: 'Preparing results', finished: 'Call ended' }[phase];
   const duration = result?.duration_s ?? elapsed;
   const timer = `${String(Math.floor(duration / 60)).padStart(2, '0')}:${String(Math.floor(duration % 60)).padStart(2, '0')}`;
   const turns = result?.transcript?.length ? result.transcript : transcript;
+  const conclusion = result?.conclusion || {};
+  const label = value => value ? String(value).replaceAll('_', ' ') : 'Not available';
+  const details = [
+    ['What went well', result?.what_went_well || conclusion.what_went_well, 'positive'],
+    ['What could improve', result?.what_went_wrong || conclusion.what_went_wrong, 'improve'],
+    ['Outcome explanation', conclusion.failure_reason, ''],
+    ['Insights', conclusion.insights, ''],
+    ['Prompt improvement', conclusion.prompt_improvement_suggestion, ''],
+  ].filter(([, text]) => text && !/^n\/a\b/i.test(text));
   return <>
     <Button className="campaign-demo-trigger" icon={<ExperimentOutlined />} disabled={disabled} onClick={() => setOpen(true)}>Demo Call</Button>
-    <Modal className="campaign-demo-modal" title={null} open={open} onCancel={close} maskClosable={!busy} footer={null} width={480} centered>
-      <div className="campaign-demo">
+    <Modal className="campaign-demo-modal" title={null} open={open} onCancel={close} mask={{ closable: false }} keyboard={false} footer={null} width={result ? 720 : 480} centered>
+      <div className={`campaign-demo ${result ? 'has-results' : ''}`}>
         <header className="campaign-demo-header"><span>DEMO CALL</span><span className={`campaign-demo-status is-${phase}`} role="status"><i />{status}</span></header>
         <div className="campaign-demo-stage">
           <div className={`campaign-demo-avatar ${phase === 'active' ? 'is-active' : ''}`}>
             {phase === 'connecting' || phase === 'processing' ? <LoadingOutlined spin /> : <AudioOutlined />}
           </div>
           <h2>{campaign.name}</h2>
-          <span className="campaign-demo-subtitle">AI voice assistant</span>
+          <span className="campaign-demo-subtitle">{result ? 'Call report' : 'AI voice assistant'}</span>
           <div className="campaign-demo-timer" aria-label="Call duration">{timer}</div>
           <div className="campaign-demo-controls">
             {phase === 'active' ? <>
@@ -191,18 +214,37 @@ export default function CampaignDemoCall({ campaign, disabled }) {
           </div>
         </div>
         {error && <Alert type="error" showIcon title={error} />}
-        {turns.length > 0 && <section className="campaign-demo-section">
+        {turns.length > 0 && !result && <section className="campaign-demo-section">
           <h3>{result ? 'Transcript' : 'Live transcript'}<span>{turns.length} messages</span></h3>
           <div className="campaign-demo-transcript" role="log" aria-label="Call transcript">
             {turns.map((item, i) => <div className="campaign-demo-turn" key={i}><span>{['agent', 'ai', 'model'].includes(String(item.role).toLowerCase()) ? 'AI' : 'You'}</span><p>{item.text}</p></div>)}
           </div>
         </section>}
         {phase === 'finished' && !result && resultUrl && <Button block onClick={() => { setError(''); results(resultUrl, generation.current); }}>Check results again</Button>}
-        {result && <section className="campaign-demo-section">
-          <h3>Call summary</h3><p className="campaign-demo-summary">{result.summary || 'No summary available.'}</p>
-          {result.call_outcome && <span className="campaign-demo-outcome">{result.call_outcome.replaceAll('_', ' ')}</span>}
-          {result.recording_available && result.recording_url && <div className="campaign-demo-recording"><h3>Recording</h3><AuthAudio src={result.recording_url} /></div>}
+        {result && <div className="campaign-demo-report">
+          <div className="campaign-demo-metrics">
+            <div><span>Outcome</span><strong>{label(result.call_outcome)}</strong></div>
+            <div><span>Appointment</span><strong>{result.appointment_booked ? 'Booked' : 'Not booked'}</strong></div>
+          </div>
+          <div className="campaign-demo-tabs" role="tablist" aria-label="Call results">
+            {[['analysis', 'Analysis', <CheckCircleOutlined key="a" />], ['transcript', 'Transcript', <FileTextOutlined key="t" />], ['recording', 'Recording', <SoundOutlined key="r" />]].map(([key, text, icon]) => <button key={key} id={`demo-tab-${key}`} role="tab" aria-selected={resultTab === key} aria-controls={`demo-panel-${key}`} onClick={() => setResultTab(key)}>{icon}{text}</button>)}
+          </div>
+          <div role="tabpanel" id={`demo-panel-${resultTab}`} aria-labelledby={`demo-tab-${resultTab}`}>
+            {resultTab === 'analysis' && <>
+              <section className="campaign-demo-section"><h3>Call summary</h3><p className="campaign-demo-summary">{result.summary || (result.analysis_status === 'failed' ? 'Analysis could not be completed for this call.' : 'No summary available.')}</p></section>
+              <div className="campaign-demo-detail-grid">{details.map(([title, text, tone]) => <section className={`campaign-demo-detail ${tone}`} key={title}><h3>{title}</h3><p>{text}</p></section>)}</div>
+            </>}
+            {resultTab === 'transcript' && turns.length > 0 && <section className="campaign-demo-section">
+          <h3>{result ? 'Transcript' : 'Live transcript'}<span>{turns.length} messages</span></h3>
+          <div className="campaign-demo-transcript" role="log" aria-label="Call transcript">
+            {turns.map((item, i) => <div className="campaign-demo-turn" key={i}><span>{['agent', 'ai', 'model'].includes(String(item.role).toLowerCase()) ? 'AI' : 'You'}</span><p>{item.text}</p></div>)}
+          </div>
         </section>}
+            {resultTab === 'transcript' && turns.length === 0 && <p className="campaign-demo-empty">No conversation was captured.</p>}
+            {resultTab === 'recording' && <section className="campaign-demo-section"><h3>Call recording</h3>{result.recording_available && result.recording_url ? <AuthAudio src={result.recording_url} /> : <p className="campaign-demo-empty">No recording available.</p>}</section>}
+          </div>
+        </div>}
+
       </div>
     </Modal>
   </>;
