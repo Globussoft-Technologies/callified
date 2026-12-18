@@ -19,7 +19,11 @@ Close and reopen the dialog to load the latest state.
 All admins in an assigned organization can use its central accounts. Admins
 continue to grant Agent and Executive access through the existing user access
 lists. Tenant-facing responses do not reveal central API keys, tokens or stream
-secrets. Tenants cannot edit or rotate central credentials. New calls require
+secrets, including through the campaign credentials endpoint. Dialing checks
+the final resolved Tata account against the initiating user’s grant, including
+campaign fallback when the account ID is omitted. Server-owned background
+calls retain their existing organization assignment checks. Tenants cannot edit
+or rotate central credentials. New calls require
 an active organization assignment. Removing and re-adding a number advances
 that organization's assignment version, so old pending stream tickets cannot
 be reused. Already connected calls retain their original organization and may

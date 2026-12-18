@@ -197,12 +197,7 @@ func (i *Initiator) Initiate(ctx context.Context, data CallData) (string, error)
 			return "", fmt.Errorf("selected provider account is inbound-only; choose an outbound account")
 		}
 		isTataProvider := creds.Provider == "tata" || creds.Provider == "smartflo" || creds.Provider == "tata_tele"
-		if isTataProvider && data.UserID > 0 {
-			allowed, err := i.db.CanUseProviderAccount(ctx, data.ExotelAccountID, data.OrgID, data.UserID)
-			if err != nil || !allowed {
-				return "", fmt.Errorf("provider account not assigned to this user")
-			}
-		}
+
 		if data.IsBridge && !isTataProvider && creds.Provider != "plivo" && creds.AppType != "voicebot" {
 			return "", fmt.Errorf("selected provider account is not a voicebot account; browser calls require app_type=voicebot")
 		}
@@ -233,6 +228,9 @@ func (i *Initiator) Initiate(ctx context.Context, data CallData) (string, error)
 	provider := creds.Provider
 	if provider == "" {
 		provider = i.cfg.DefaultProvider
+	}
+	if err := authorizeResolvedTataAccount(ctx, provider, creds.AccountID, data.OrgID, data.UserID, i.db.CanUseProviderAccount); err != nil {
+		return "", err
 	}
 	// Carry the Exotel app/flow type and account choice through to the webhook
 	// and hangup path so they use the same credentials used to place the call.
@@ -499,4 +497,20 @@ func (i *Initiator) Hangup(ctx context.Context, callSid string, campaignID int64
 		client := NewExotelClient(creds.APIKey, creds.APIToken, creds.AccountSID, creds.CallerID, creds.AppID, creds.AppType, creds.Region, creds.Subdomain)
 		return client.Hangup(ctx, callSid)
 	}
+}
+
+// Authorize the final account, including personal and campaign fallbacks, before
+// reserving a call, preparing media, or contacting the carrier.
+func authorizeResolvedTataAccount(ctx context.Context, provider string, accountID, orgID, userID int64, canUse func(context.Context, int64, int64, int64) (bool, error)) error {
+	if userID <= 0 || (provider != "tata" && provider != "smartflo" && provider != "tata_tele") {
+		return nil
+	}
+	if accountID <= 0 {
+		return fmt.Errorf("provider account not assigned to this user")
+	}
+	allowed, err := canUse(ctx, accountID, orgID, userID)
+	if err != nil || !allowed {
+		return fmt.Errorf("provider account not assigned to this user")
+	}
+	return nil
 }

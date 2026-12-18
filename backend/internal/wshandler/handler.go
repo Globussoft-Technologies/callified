@@ -1712,11 +1712,7 @@ func (h *Handler) configureVoicePipeline(sess *CallSession) {
 		sess.SetTTSInstance(nil)
 		return
 	}
-	if !strings.EqualFold(strings.TrimSpace(sess.TTSProvider), "gemini_live") {
-		sess.TTSVoiceID = db.DefaultTTSVoiceID
-	}
-	sess.TTSProvider = db.DefaultTTSProvider
-	sess.GeminiLive = true
+	sess.GeminiLive = strings.EqualFold(strings.TrimSpace(sess.TTSProvider), "gemini_live")
 	if !sess.GeminiLive {
 		return
 	}

@@ -1389,11 +1389,8 @@ func (d *DB) GetCampaignVoiceSettings(campaignID int64) (VoiceSettings, error) {
 	}
 	base, _ := d.GetOrganizationVoiceSettings(orgID)
 	if provider.String != "" && voiceID.String != "" {
-		base.TTSProvider = DefaultTTSProvider
-		base.TTSVoiceID = DefaultTTSVoiceID
-		if provider.String == DefaultTTSProvider {
-			base.TTSVoiceID = voiceID.String
-		}
+		base.TTSProvider = provider.String
+		base.TTSVoiceID = voiceID.String
 		base.TTSLanguage = coalesceStr(lang.String, DefaultTTSLanguage)
 	}
 	if maxDuration.Valid {

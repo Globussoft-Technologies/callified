@@ -20,8 +20,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/globussoft/callified-backend/internal/callguard"
 	"github.com/globussoft/callified-backend/internal/config"
 	"github.com/globussoft/callified-backend/internal/db"
+	"github.com/globussoft/callified-backend/internal/dial"
 	rstore "github.com/globussoft/callified-backend/internal/redis"
 	"github.com/go-sql-driver/mysql"
 	"github.com/golang-jwt/jwt/v5"
@@ -524,6 +526,67 @@ func TestOptionalUsernameEndToEndMySQL(t *testing.T) {
 		var count int
 		require.NoError(t, pool.QueryRow("SELECT COUNT(*) FROM users WHERE org_id=42 AND is_active=1 AND role='Admin'").Scan(&count))
 		require.Equal(t, 1, count)
+	})
+	t.Run("central Tata secrets and campaign fallback enforce access", func(t *testing.T) {
+		account, err := database.CreateOrgExotelAccount(0, "tata", "Synthetic Shared Security Account", "private-support-key", "private-token", "", "", "919999000000", "synthetic-agent", "exoml", "outbound", "", "", true)
+		require.NoError(t, err)
+		require.NoError(t, database.SetTataOrganizationAccounts(context.Background(), 1, 2, []int64{account}, nil))
+		result, err := pool.Exec("INSERT INTO campaigns(org_id,name,exotel_account_id) VALUES (2,'Synthetic security campaign',?)", account)
+		require.NoError(t, err)
+		campaign, err := result.LastInsertId()
+		require.NoError(t, err)
+		endpoint := fmt.Sprintf("/api/campaigns/%d/exotel-creds", campaign)
+		code, data := request("GET", endpoint, nil, at)
+		require.Equal(t, 200, code, data)
+		require.Empty(t, data["exotel_api_key"])
+		require.Empty(t, data["exotel_api_token"])
+		require.Equal(t, "919999000000", data["exotel_caller_id"])
+		code, data = request("GET", endpoint, nil, st)
+		require.Equal(t, 200, code, data)
+		require.Equal(t, "private-support-key", data["exotel_api_key"])
+		owned, err := database.CreateOrgExotelAccount(2, "tata", "Synthetic Owned Security Account", "owned-private-key", "owned-private-token", "", "", "919999000002", "synthetic-agent", "exoml", "outbound", "", "", false)
+		require.NoError(t, err)
+		_, err = pool.Exec("UPDATE campaigns SET exotel_account_id=? WHERE id=?", owned, campaign)
+		require.NoError(t, err)
+		for _, provider := range []string{"tata", "smartflo", "tata_tele"} {
+			_, err = pool.Exec("UPDATE org_exotel_accounts SET provider=? WHERE id=?", provider, owned)
+			require.NoError(t, err)
+			require.NoError(t, database.SetTataSetupLocked(context.Background(), 1, 2, false))
+			code, data = request("GET", endpoint, nil, at)
+			require.Equal(t, 200, code, data)
+			require.Equal(t, "owned-private-key", data["exotel_api_key"])
+			require.NoError(t, database.SetTataSetupLocked(context.Background(), 1, 2, true))
+			code, data = request("GET", endpoint, nil, at)
+			require.Equal(t, 200, code, data)
+			require.Empty(t, data["exotel_api_key"])
+			require.Empty(t, data["exotel_api_token"])
+			code, data = request("GET", endpoint, nil, st)
+			require.Equal(t, 200, code, data)
+			require.Equal(t, "owned-private-key", data["exotel_api_key"])
+		}
+		_, err = pool.Exec("UPDATE campaigns SET exotel_account_id=? WHERE id=?", account, campaign)
+		require.NoError(t, err)
+		agent, err := database.CreateUser("tata-security-agent@example.invalid", hash, "Synthetic Restricted Agent", "Agent", 2)
+		require.NoError(t, err)
+		// Select an allowed local clock zone; no real carrier is contacted.
+		for offset := -12; offset <= 12; offset++ {
+			zone := fmt.Sprintf("Etc/GMT%+d", offset)
+			if callguard.Check(zone).Allowed {
+				_, err = pool.Exec("UPDATE organizations SET timezone=? WHERE id=2", zone)
+				require.NoError(t, err)
+				break
+			}
+		}
+		_, err = pool.Exec("INSERT INTO org_credits(org_id,balance_paise) VALUES (2,100000) ON DUPLICATE KEY UPDATE balance_paise=100000")
+		require.NoError(t, err)
+		initiator := dial.New(srv.cfg, nil, database, nil, zap.NewNop())
+		for _, explicit := range []int64{0, account} {
+			_, err = initiator.Initiate(context.Background(), dial.CallData{CampaignID: campaign, OrgID: 2, UserID: agent, LeadPhone: "919999000001", ExotelAccountID: explicit})
+			require.ErrorContains(t, err, "provider account not assigned to this user")
+		}
+		require.NoError(t, database.SetUserAllowedExotelAccountIDs(agent, 2, []int64{account}))
+		_, err = initiator.Initiate(context.Background(), dial.CallData{CampaignID: campaign, OrgID: 2, UserID: agent, LeadPhone: "919999000001"})
+		require.ErrorIs(t, err, dial.ErrTataStreamNotReady, "granted account proceeds to readiness guard without contacting carrier")
 	})
 	// Persist browser-test connection details, with synthetic accounts only.
 	if ready := os.Getenv("CALLIFIED_USERNAME_E2E_READY"); ready != "" {

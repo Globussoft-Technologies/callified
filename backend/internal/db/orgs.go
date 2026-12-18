@@ -229,10 +229,7 @@ func (d *DB) GetOrganizationVoiceSettings(orgID int64) (VoiceSettings, error) {
 			MaxCallDurationSeconds: 0,
 		}, nil
 	}
-	prov := DefaultTTSProvider
-	if provider.String != prov {
-		voiceID.String = DefaultTTSVoiceID
-	}
+	prov := coalesceStr(provider.String, DefaultTTSProvider)
 	return VoiceSettings{
 		TTSProvider:            prov,
 		TTSVoiceID:             coalesceStr(voiceID.String, DefaultVoiceIDFor(prov)),
@@ -247,7 +244,6 @@ func (d *DB) GetOrganizationVoiceSettings(orgID int64) (VoiceSettings, error) {
 //
 // DefaultTTSVoiceID is the Gemini Kore voice used for unconfigured AI calls.
 const (
-	// DefaultTTSProvider = "sarvam" // Legacy provider disabled for AI calls.
 	DefaultTTSProvider = "gemini_live"
 	DefaultTTSVoiceID  = "Kore"
 	DefaultTTSLanguage = "en"
@@ -263,8 +259,8 @@ func DefaultVoiceIDFor(provider string) string {
 		return "raj" // first male voice, analogous role to Aditya
 	case "elevenlabs":
 		return "s0oIsoSJ9raiUm7DJNzW" // voices.js marks this as "⭐ Default Voice"
-	case "sarvam", "":
-		return DefaultTTSVoiceID
+	case "sarvam":
+		return "aditya"
 	}
 	return DefaultTTSVoiceID
 }
