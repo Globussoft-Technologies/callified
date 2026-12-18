@@ -67,6 +67,10 @@ func (s *Server) createUser(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid JSON")
 		return
 	}
+	if req.ProviderAccount != nil && isTataOutgoing(req.ProviderAccount.Provider, req.ProviderAccount.Direction) {
+		writeError(w, 400, "add outgoing Tata accounts through organization Provider Accounts, then assign users access")
+		return
+	}
 	req.Email = strings.TrimSpace(strings.ToLower(req.Email))
 	req.Username = db.NormalizeUsername(req.Username)
 	if req.Username != "" && !db.ValidUsername(req.Username) {
@@ -141,6 +145,9 @@ func (s *Server) maybeCreateUserProviderAccount(userID, orgID int64, pa *provide
 		return
 	}
 	normalizeProviderAccountRequest(pa)
+	if isTataOutgoing(pa.Provider, pa.Direction) {
+		return
+	}
 	if errMsg := validateProviderAccount(pa.Provider, pa.Direction, pa.Name, pa.APIKey, pa.APIToken, pa.APISecret, pa.AccountSID, pa.CallerID, pa.AppID); errMsg != "" {
 		return
 	}
@@ -371,6 +378,10 @@ func (s *Server) createAgentUnderManager(w http.ResponseWriter, r *http.Request)
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	if req.ProviderAccount != nil && isTataOutgoing(req.ProviderAccount.Provider, req.ProviderAccount.Direction) {
+		writeError(w, 400, "add outgoing Tata accounts through organization Provider Accounts, then assign users access")
 		return
 	}
 	req.Email = strings.TrimSpace(strings.ToLower(req.Email))

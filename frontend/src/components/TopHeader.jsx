@@ -72,7 +72,7 @@ const NAV_ICONS = {
   knowledge: 'book', sandbox: 'experiment', 'ai-receptionist': 'robot', team: 'team',
   settings: 'settings', billing: 'bank', integrations: 'api', 'exotel-accounts': 'phone',
   logs: 'file', dnd: 'stop', 'delete-leads': 'delete', subscriptions: 'bank',
-  'feature-flags': 'power',
+  'feature-flags': 'power', 'tata-accounts': 'phone',
 };
 
 const TAB_PERMISSION = {
@@ -100,6 +100,7 @@ const TAB_PERMISSION = {
 
 const SUPER_ADMIN_TABS = [
   { id: 'subscriptions', label: 'Subscriptions', path: '/subscriptions', testid: 'tab-subscriptions' },
+  { id: 'tata-accounts', label: 'Tata Tele Accounts', path: '/tata-accounts', testid: 'tab-tata-accounts' },
   { id: 'feature-flags', label: 'Feature Flags', path: '/feature-flags', testid: 'tab-feature-flags' },
 ];
 
@@ -215,6 +216,7 @@ export default function TopHeader({ userRole, currentUser, handleLogout, apiFetc
   const isTeamLeader = userRole === 'TeamLeader';
   const canViewCampaigns = hasPermission('campaigns.view');
   const allowedTab = (tab) => {
+    if (tab.id === 'exotel-accounts') return hasPermission('provider_accounts.global') || hasPermission('provider_accounts.tata_outbound');
     const key = TAB_PERMISSION[tab.id];
     return !key || hasPermission(key);
   };

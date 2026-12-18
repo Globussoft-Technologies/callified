@@ -21,7 +21,7 @@ func (d *DB) SetTataStreamSecret(id, orgID int64, hash string) error {
 }
 func (d *DB) GetTataAccountByStreamSecret(ctx context.Context, hash string) (*OrgExotelAccount, error) {
 	a := &OrgExotelAccount{}
-	err := d.pool.QueryRowContext(ctx, `SELECT id,org_id,COALESCE(direction,'outbound'),caller_id,provider FROM org_exotel_accounts WHERE tata_stream_secret_hash=? AND provider IN ('tata','smartflo','tata_tele') AND user_id IS NULL`, hash).Scan(&a.ID, &a.OrgID, &a.Direction, &a.CallerID, &a.Provider)
+	err := d.pool.QueryRowContext(ctx, `SELECT id,org_id,COALESCE(direction,'outbound'),caller_id,provider,assignment_version,is_central FROM org_exotel_accounts WHERE tata_stream_secret_hash=? AND provider IN ('tata','smartflo','tata_tele') AND user_id IS NULL`, hash).Scan(&a.ID, &a.OrgID, &a.Direction, &a.CallerID, &a.Provider, &a.AssignmentVersion, &a.IsCentral)
 	return a, err
 }
 
@@ -42,6 +42,12 @@ func (d *DB) MarkTataStreamVerified(ctx context.Context, id, orgID int64, hash s
 }
 func (d *DB) TataStreamReady(ctx context.Context, id, orgID int64) (bool, error) {
 	var ready bool
-	err := d.pool.QueryRowContext(ctx, `SELECT COALESCE(tata_stream_secret_hash <> '' AND tata_stream_verified_hash=tata_stream_secret_hash,FALSE) FROM org_exotel_accounts WHERE id=? AND org_id=? AND provider IN ('tata','smartflo','tata_tele')`, id, orgID).Scan(&ready)
+	scope := orgProviderScopeSQL
+	args := []any{id, orgID, orgID}
+	if orgID == 0 {
+		scope = `is_central=1 AND org_id=0`
+		args = []any{id}
+	}
+	err := d.pool.QueryRowContext(ctx, `SELECT COALESCE(tata_stream_secret_hash <> '' AND tata_stream_verified_hash=tata_stream_secret_hash,FALSE) FROM org_exotel_accounts WHERE id=? AND provider IN ('tata','smartflo','tata_tele') AND `+scope, args...).Scan(&ready)
 	return ready, err
 }

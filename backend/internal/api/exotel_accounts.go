@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 
@@ -23,17 +24,35 @@ type exotelAccountOption struct {
 // ── GET /api/exotel-accounts ─────────────────────────────────────────────────
 
 func (s *Server) listExotelAccounts(w http.ResponseWriter, r *http.Request) {
-	if !s.requirePermission(w, r, "provider_accounts.global") {
+	if !s.requireAnyPermission(w, r, "provider_accounts.global", tataConfigurePermission) {
 		return
 	}
 	ac := getAuth(r)
-	accounts, err := s.db.GetOrgExotelAccounts(ac.OrgID)
+	var accounts []db.OrgExotelAccount
+	var err error
+	if centralTataRequest(r) {
+		accounts, err = s.db.ListCentralTataAccounts()
+	} else {
+		accounts, err = s.db.GetOrgExotelAccounts(ac.OrgID)
+	}
 	if err != nil {
 		s.logger.Sugar().Errorw("listExotelAccounts", "err", err)
 		writeError(w, http.StatusInternalServerError, "internal error")
 		return
 	}
-	writeJSON(w, http.StatusOK, emptyJSON(accounts))
+	canTata, permErr := s.authHasPermission(ac, tataConfigurePermission)
+	if permErr != nil {
+		writeError(w, 500, "could not load permission")
+		return
+	}
+	canGlobal, permErr := s.authHasPermission(ac, "provider_accounts.global")
+	if permErr != nil {
+		writeError(w, 500, "could not load permission")
+		return
+	}
+	visible := providerAccountViews(accounts, canGlobal, canTata, centralTataRequest(r))
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, visible)
 }
 
 // ── GET /api/exotel-accounts/options ─────────────────────────────────────────
@@ -48,7 +67,7 @@ func (s *Server) listExotelAccountOptions(w http.ResponseWriter, r *http.Request
 	}
 	// Non-Admins only see org-level accounts explicitly allowed for them.
 	// Admins bypass the filter so they can manage campaigns for any account.
-	if ac.Role != db.RoleAdmin {
+	if ac.Role != db.RoleAdmin && !s.isSuperAdmin(ac.Email) {
 		allowedIDs, err := s.db.GetUserAllowedExotelAccountIDs(ac.UserID)
 		if err != nil {
 			s.logger.Sugar().Errorw("listExotelAccountOptions: allowed ids", "err", err)
@@ -104,7 +123,7 @@ func (s *Server) listExotelAccountOptions(w http.ResponseWriter, r *http.Request
 // ── POST /api/exotel-accounts ────────────────────────────────────────────────
 
 func (s *Server) createExotelAccount(w http.ResponseWriter, r *http.Request) {
-	if !s.requirePermission(w, r, "provider_accounts.global") {
+	if !s.requireAnyPermission(w, r, "provider_accounts.global", tataConfigurePermission) {
 		return
 	}
 	ac := getAuth(r)
@@ -126,6 +145,7 @@ func (s *Server) createExotelAccount(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid JSON")
 		return
 	}
+	req.Provider = strings.ToLower(strings.TrimSpace(req.Provider))
 	if req.Provider == "" {
 		req.Provider = "exotel"
 	}
@@ -133,6 +153,9 @@ func (s *Server) createExotelAccount(w http.ResponseWriter, r *http.Request) {
 		req.AppType = "exoml"
 	}
 	req.Direction = normalizeProviderDirection(req.Direction)
+	if !s.requireProviderConfiguration(w, r, req.Provider, req.Direction) {
+		return
+	}
 	if err := validateProviderAccount(req.Provider, req.Direction, req.Name, req.APIKey, req.APIToken, req.APISecret, req.AccountSID, req.CallerID, req.AppID); err != "" {
 		writeError(w, http.StatusBadRequest, err)
 		return
@@ -141,9 +164,13 @@ func (s *Server) createExotelAccount(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "app_type must be 'exoml' or 'voicebot'")
 		return
 	}
-	id, err := s.db.CreateOrgExotelAccount(ac.OrgID, req.Provider,
+	orgID := ac.OrgID
+	if centralTataRequest(r) {
+		orgID = 0
+	}
+	id, err := s.db.CreateOrgExotelAccount(orgID, req.Provider,
 		strings.TrimSpace(req.Name), req.APIKey, req.APIToken, req.APISecret,
-		req.AccountSID, req.CallerID, req.AppID, req.AppType, req.Direction, req.Region, req.Subdomain)
+		req.AccountSID, req.CallerID, req.AppID, req.AppType, req.Direction, req.Region, req.Subdomain, centralTataRequest(r))
 	if err != nil {
 		s.logger.Sugar().Errorw("createExotelAccount", "err", err)
 		writeError(w, http.StatusInternalServerError, "internal error")
@@ -155,10 +182,9 @@ func (s *Server) createExotelAccount(w http.ResponseWriter, r *http.Request) {
 // ── PUT /api/exotel-accounts/{id} ────────────────────────────────────────────
 
 func (s *Server) updateExotelAccount(w http.ResponseWriter, r *http.Request) {
-	if !s.requirePermission(w, r, "provider_accounts.global") {
+	if !s.requireAnyPermission(w, r, "provider_accounts.global", tataConfigurePermission) {
 		return
 	}
-	ac := getAuth(r)
 	id, err := parseID(r, "id")
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid id")
@@ -182,6 +208,7 @@ func (s *Server) updateExotelAccount(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid JSON")
 		return
 	}
+	req.Provider = strings.ToLower(strings.TrimSpace(req.Provider))
 	if req.Provider == "" {
 		req.Provider = "exotel"
 	}
@@ -189,6 +216,9 @@ func (s *Server) updateExotelAccount(w http.ResponseWriter, r *http.Request) {
 		req.AppType = "exoml"
 	}
 	req.Direction = normalizeProviderDirection(req.Direction)
+	if !s.requireProviderConfiguration(w, r, req.Provider, req.Direction) {
+		return
+	}
 	if errMsg := validateProviderAccount(req.Provider, req.Direction, req.Name, req.APIKey, req.APIToken, req.APISecret, req.AccountSID, req.CallerID, req.AppID); errMsg != "" {
 		writeError(w, http.StatusBadRequest, errMsg)
 		return
@@ -197,9 +227,13 @@ func (s *Server) updateExotelAccount(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "app_type must be 'exoml' or 'voicebot'")
 		return
 	}
-	if err := s.db.UpdateOrgExotelAccount(id, ac.OrgID, req.Provider,
+	account := s.configurableProviderAccount(w, r, id)
+	if account == nil {
+		return
+	}
+	if err := s.db.UpdateOrgExotelAccount(id, account.OrgID, req.Provider,
 		strings.TrimSpace(req.Name), req.APIKey, req.APIToken, req.APISecret,
-		req.AccountSID, req.CallerID, req.AppID, req.AppType, req.Direction, req.Region, req.Subdomain); err != nil {
+		req.AccountSID, req.CallerID, req.AppID, req.AppType, req.Direction, req.Region, req.Subdomain, centralTataRequest(r)); err != nil {
 		s.logger.Sugar().Errorw("updateExotelAccount", "err", err)
 		writeError(w, http.StatusInternalServerError, "internal error")
 		return
@@ -210,16 +244,27 @@ func (s *Server) updateExotelAccount(w http.ResponseWriter, r *http.Request) {
 // ── DELETE /api/exotel-accounts/{id} ─────────────────────────────────────────
 
 func (s *Server) deleteExotelAccount(w http.ResponseWriter, r *http.Request) {
-	if !s.requirePermission(w, r, "provider_accounts.global") {
+	if !s.requireAnyPermission(w, r, "provider_accounts.global", tataConfigurePermission) {
 		return
 	}
-	ac := getAuth(r)
 	id, err := parseID(r, "id")
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid id")
 		return
 	}
-	if err := s.db.DeleteOrgExotelAccount(id, ac.OrgID); err != nil {
+	account := s.configurableProviderAccount(w, r, id)
+	if account == nil {
+		return
+	}
+	if account.IsCentral && len(account.AssignedOrgIDs) > 0 {
+		writeError(w, 409, "unselect this Tata account from all organizations before deleting it")
+		return
+	}
+	if err := s.db.DeleteOrgExotelAccount(id, account.OrgID, centralTataRequest(r)); err != nil {
+		if errors.Is(err, db.ErrTataAccountAssigned) {
+			writeError(w, 409, err.Error())
+			return
+		}
 		s.logger.Sugar().Errorw("deleteExotelAccount", "err", err)
 		writeError(w, http.StatusInternalServerError, "internal error")
 		return
@@ -251,6 +296,17 @@ func (s *Server) setCampaignExotelAccount(w http.ResponseWriter, r *http.Request
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON")
 		return
+	}
+	if req.ExotelAccountID > 0 {
+		account, err := s.db.GetOrgExotelAccountByID(req.ExotelAccountID, campaign.OrgID)
+		if err != nil {
+			writeError(w, 500, "could not load account")
+			return
+		}
+		if account == nil || account.Direction == "inbound" {
+			writeError(w, 400, "choose an outbound account assigned to this organization")
+			return
+		}
 	}
 	if err := s.db.SetCampaignExotelAccount(campaign.ID, req.ExotelAccountID); err != nil {
 		s.logger.Sugar().Errorw("setCampaignExotelAccount", "err", err)
@@ -299,4 +355,26 @@ func validateProviderAccount(provider, direction, name, apiKey, apiToken, apiSec
 		}
 	}
 	return ""
+}
+
+func providerAccountViews(accounts []db.OrgExotelAccount, canGlobal, canTata, central bool) []db.OrgExotelAccount {
+	visible := []db.OrgExotelAccount{}
+	for _, a := range accounts {
+		a.CanConfigure = canGlobal
+		if isTataOutgoing(a.Provider, a.Direction) {
+			a.CanConfigure = canTata
+		}
+		if a.IsCentral && !central {
+			a.CanConfigure = false
+		}
+		if !a.CanConfigure {
+			a.APIKey = ""
+			a.APIToken = ""
+			a.APISecret = ""
+		}
+		if isTataOutgoing(a.Provider, a.Direction) || canGlobal {
+			visible = append(visible, a)
+		}
+	}
+	return visible
 }

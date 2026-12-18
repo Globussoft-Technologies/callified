@@ -1,4 +1,5 @@
 import React, { createContext, useContext, useState, useEffect } from 'react';
+import { geminiCampaignVoice } from '../utils/campaignVoice';
 import { API_URL } from '../constants/api';
 import { INDIAN_VOICES } from '../constants/voices';
 import { useAuth } from './AuthContext';
@@ -10,8 +11,8 @@ export function VoiceProvider({ children }) {
   const { apiFetch, currentUser } = useAuth();
   const { selectedOrg } = useOrg();
 
-  const [activeVoiceProvider, setActiveVoiceProvider] = useState('elevenlabs');
-  const [activeVoiceId, setActiveVoiceId] = useState('');
+  const [activeVoiceProvider, setActiveVoiceProvider] = useState('gemini_live');
+  const [activeVoiceId, setActiveVoiceId] = useState('Kore');
   // Platform-wide default is English. Was 'hi' which forced Hindi on every
   // org that hadn't explicitly saved a language — including new orgs and
   // any org where tts_provider is NULL (which used to keep this loader from
@@ -29,7 +30,7 @@ export function VoiceProvider({ children }) {
     (async () => {
       try {
         const vRes = await apiFetch(`${API_URL}/organizations/${selectedOrg.id}/voice-settings`);
-        const vs = await vRes.json();
+        const vs = geminiCampaignVoice(await vRes.json());
         if (vs.tts_provider) setActiveVoiceProvider(vs.tts_provider);
         if (vs.tts_voice_id) {
           setActiveVoiceId(vs.tts_voice_id);

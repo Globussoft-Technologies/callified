@@ -19,7 +19,6 @@ function voiceOptions(provider, language) {
 }
 
 export default function CampaignVoiceSettings({ voice, onChange, canSave = false, saveStatus, onSave, onReset, tourExample = false }) {
-  const needsSave = Boolean(voice.tts_provider && voice.tts_provider !== 'gemini_live');
   voice = geminiCampaignVoice(voice);
   const provider = voice.tts_provider;
   const maxMinutes = Number(voice.max_call_duration_seconds || 0) / 60;
@@ -46,7 +45,6 @@ export default function CampaignVoiceSettings({ voice, onChange, canSave = false
       {(canSave || tourExample) && <button type="button" style={{ background: 'var(--surface-raised)', border: `1px solid ${T.border}`, color: 'var(--text-secondary)', borderRadius: 8, padding: '6px 14px', fontSize: 12, fontWeight: 600, fontFamily: T.font }} onClick={onReset}>Reset to Org Default</button>}
     </div>
     <div style={{ fontSize: '0.7rem', color: T.accent, marginTop: 6 }}>{provider ? `Selected: ${providerLabel} - ${voiceLabel}${langLabel ? ` (${langLabel})` : ''}${maxMinutes > 0 ? ` · Max call time ${Math.round(maxMinutes)} min` : ' · No max limit'}` : 'Using org default'}</div>
-    {needsSave && <div style={{ fontSize: '0.7rem', color: T.muted, marginTop: 4 }}>Save to apply Gemini Live to this campaign.</div>}
     {VOICE_RECOMMENDATIONS[voice.tts_language]?.[provider]?.note && <div style={{ fontSize: '0.65rem', color: '#0891b2', marginTop: 4 }}><InfoCircleOutlined /> {VOICE_RECOMMENDATIONS[voice.tts_language][provider].note}</div>}
   </div>;
 }

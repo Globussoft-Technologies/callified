@@ -178,13 +178,17 @@ func TestPlivoBridgeHydrationDoesNotStartAI(t *testing.T) {
 	sess := NewCallSession("plivo-carrier-call", nil, zap.NewNop())
 	sess.Provider, sess.CallSid, sess.LivePreparationSID = "plivo", "carrier-call", "app-call"
 	sess.OrgID = 7
+	sess.GeminiLive = true // Initial configuration may precede bridge hydration.
 	startedAI := false
 	sess.StartSTT = func() { startedAI = true }
 	sess.SendGreeting = func() { startedAI = true }
 	stop := h.handleTextFrame(ctx, sess, []byte(`{"event":"start","start":{"callId":"carrier-call","streamId":"plivo-stream"}}`))
 	require.False(t, stop)
 	require.True(t, sess.IsBridge)
+	require.False(t, sess.GeminiLive, "manual browser bridge must not retain Gemini pipeline state")
 	require.False(t, startedAI)
+	require.Nil(t, sess.StartSTT)
+	require.Nil(t, sess.SendGreeting)
 	got, ok := h.sessionsByCallSid.Load("app-call")
 	require.True(t, ok)
 	require.Same(t, sess, got)

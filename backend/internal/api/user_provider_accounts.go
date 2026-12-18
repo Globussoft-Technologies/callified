@@ -135,6 +135,10 @@ func (s *Server) createUserProviderAccount(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	normalizeProviderAccountRequest(&req)
+	if isTataOutgoing(req.Provider, req.Direction) {
+		writeError(w, 400, "configure outgoing Tata through organization Provider Accounts with superadmin permission")
+		return
+	}
 	if errMsg := validateProviderAccount(req.Provider, req.Direction, req.Name, req.APIKey, req.APIToken, req.APISecret, req.AccountSID, req.CallerID, req.AppID); errMsg != "" {
 		writeError(w, http.StatusBadRequest, errMsg)
 		return
@@ -176,6 +180,10 @@ func (s *Server) updateUserProviderAccount(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	normalizeProviderAccountRequest(&req)
+	if isTataOutgoing(req.Provider, req.Direction) {
+		writeError(w, 400, "configure outgoing Tata through organization Provider Accounts with superadmin permission")
+		return
+	}
 	if errMsg := validateProviderAccount(req.Provider, req.Direction, req.Name, req.APIKey, req.APIToken, req.APISecret, req.AccountSID, req.CallerID, req.AppID); errMsg != "" {
 		writeError(w, http.StatusBadRequest, errMsg)
 		return
@@ -256,6 +264,10 @@ func (s *Server) createMyProviderAccount(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	normalizeProviderAccountRequest(&req)
+	if isTataOutgoing(req.Provider, req.Direction) {
+		writeError(w, 400, "configure outgoing Tata through organization Provider Accounts with superadmin permission")
+		return
+	}
 	if errMsg := validateProviderAccount(req.Provider, req.Direction, req.Name, req.APIKey, req.APIToken, req.APISecret, req.AccountSID, req.CallerID, req.AppID); errMsg != "" {
 		writeError(w, http.StatusBadRequest, errMsg)
 		return

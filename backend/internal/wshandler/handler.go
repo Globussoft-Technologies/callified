@@ -169,6 +169,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "invalid stream ticket", http.StatusUnauthorized)
 			return
 		}
+		if h.db != nil && !verifiedTata.Inbound {
+			owned, err := h.db.TataAccountBelongsToOrg(r.Context(), verifiedTata.AccountID, verifiedTata.Pending.OrgID, verifiedTata.AssignmentVersion)
+			if err != nil || !owned {
+				http.Error(w, "Tata account assignment changed", http.StatusForbidden)
+				return
+			}
+		}
 		// All session settings must come from authenticated state, never query parameters.
 		q = url.Values{}
 	}
@@ -1590,6 +1597,11 @@ func (h *Handler) handleStartEvent(ctx context.Context, sess *CallSession, event
 				sess.SkipCredits = info.SkipCredits
 				sess.UserEmail = info.UserEmail
 				sess.UserID = info.UserID
+				// Establish bridge mode before selecting the pipeline or releasing
+				// live context readiness. Manual calls must not retain AI state.
+				if info.IsBridge {
+					sess.IsBridge = true
+				}
 				// Rebuild SystemPrompt and GreetingText now that we know the
 				// real campaign/org/lead. The initial initializeCall ran
 				// before the start event with all-zero IDs (Exotel's Passthru
@@ -1611,15 +1623,14 @@ func (h *Handler) handleStartEvent(ctx context.Context, sess *CallSession, event
 				// The TTS worker reads sess.TTSInstance() on every sentence, so
 				// swapping it here makes subsequent synthesis use the correct
 				// provider without restarting the goroutine.
-				if sess.TTSProvider != "" && !sess.GeminiLive {
+				if !sess.IsBridge && sess.TTSProvider != "" && !sess.GeminiLive {
 					if newProv, err := tts.New(sess.TTSProvider, h.ttsKeys); err == nil && newProv != nil {
 						sess.SetTTSInstance(newProv)
 					}
 				}
 				// Bridge mode: skip AI pipeline entirely (no STT, no greeting).
 				// Audio from Exotel is relayed to the agent browser via BridgeCh.
-				if info.IsBridge {
-					sess.IsBridge = true
+				if sess.IsBridge {
 					sess.StartSTT = nil
 					sess.SendGreeting = nil
 					h.log.Info("bridge mode: AI pipeline skipped", zap.String("call_sid", callSid))

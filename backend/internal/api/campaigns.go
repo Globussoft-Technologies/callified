@@ -1268,6 +1268,24 @@ func (s *Server) getCampaignExotelCreds(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusInternalServerError, "internal error")
 		return
 	}
+	if creds.AccountID > 0 && !s.isSuperAdmin(getAuth(r).Email) {
+		account, lookupErr := s.db.GetOrgExotelAccountByID(creds.AccountID, campaign.OrgID)
+		if lookupErr != nil || account == nil {
+			writeError(w, http.StatusInternalServerError, "could not verify provider account")
+			return
+		}
+		key := "provider_accounts.global"
+		if isTataOutgoing(account.Provider, account.Direction) {
+			key = tataConfigurePermission
+		}
+		allowed, permissionErr := s.authHasPermission(getAuth(r), key)
+		if permissionErr != nil {
+			writeError(w, http.StatusInternalServerError, "could not verify provider permission")
+			return
+		}
+		creds = campaignCredentialView(creds, account.IsCentral || !allowed)
+	}
+	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, creds)
 }
 
@@ -2191,4 +2209,15 @@ func (s *Server) getCampaignAssignedUsers(w http.ResponseWriter, r *http.Request
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"user_ids": ids})
+}
+
+// Shared credentials remain server-side; keep caller/routing metadata available.
+func campaignCredentialView(creds db.ExotelCreds, redact bool) db.ExotelCreds {
+	if redact {
+		creds.APIKey = ""
+		creds.APIToken = ""
+		creds.APISecret = ""
+		creds.AccountSID = ""
+	}
+	return creds
 }

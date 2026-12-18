@@ -41,6 +41,8 @@ func (s *Server) writeSuperAdminLifecycleError(w http.ResponseWriter, err error)
 		writeError(w, http.StatusNotFound, err.Error())
 	case errors.Is(err, db.ErrAdminAccessProtected):
 		writeError(w, http.StatusForbidden, err.Error())
+	case errors.Is(err, db.ErrLastActiveTenantAdmin), errors.Is(err, db.ErrAdminBillingNeedsReview), errors.Is(err, db.ErrAdminPersonalAccounts):
+		writeError(w, http.StatusConflict, err.Error())
 	case errors.Is(err, db.ErrPurgeApproval), errors.Is(err, db.ErrPurgeDataRemaining):
 		writeError(w, http.StatusConflict, err.Error())
 	case errors.Is(err, db.ErrUsernameUnavailable), errors.Is(err, db.ErrOrgState), errors.Is(err, db.ErrOrgNameMismatch), errors.Is(err, db.ErrRetirementPending), errors.Is(err, db.ErrAdminInviteConflict), errors.Is(err, db.ErrBillingOwnershipConflict):
@@ -90,7 +92,7 @@ func (s *Server) listSuperAdminAudit(w http.ResponseWriter, r *http.Request) {
 		orgID, err = strconv.ParseInt(raw, 10, 64)
 		ok = ok && err == nil && orgID > 0
 	}
-	if !ok || (category != "" && category != "organization" && category != "admin" && category != "billing") {
+	if !ok || (category != "" && category != "organization" && category != "admin" && category != "billing" && category != "tata") {
 		writeError(w, http.StatusBadRequest, "invalid audit filters")
 		return
 	}

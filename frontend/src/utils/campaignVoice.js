@@ -9,6 +9,6 @@ export function geminiCampaignVoice(settings = {}) {
   return {
     ...settings,
     tts_provider: 'gemini_live',
-    tts_voice_id: validVoice ? settings.tts_voice_id : voices[0].id,
+    tts_voice_id: validVoice ? settings.tts_voice_id : 'Kore',
   };
 }

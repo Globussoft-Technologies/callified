@@ -21,7 +21,7 @@ func TestTataSecretLookupResolvesServerOwnership(t *testing.T) {
 	require.NoError(t, err)
 	defer pool.Close()
 	d := &DB{pool: pool}
-	mock.ExpectQuery("SELECT id,org_id").WithArgs("known-hash").WillReturnRows(sqlmock.NewRows([]string{"id", "org_id", "direction", "caller_id", "provider"}).AddRow(7, 9, "inbound", "919999999999", "tata"))
+	mock.ExpectQuery("SELECT id,org_id").WithArgs("known-hash").WillReturnRows(sqlmock.NewRows([]string{"id", "org_id", "direction", "caller_id", "provider", "assignment_version", "is_central"}).AddRow(7, 9, "inbound", "919999999999", "tata", 0, false))
 	account, err := d.GetTataAccountByStreamSecret(context.Background(), "known-hash")
 	require.NoError(t, err)
 	require.Equal(t, int64(9), account.OrgID)
@@ -34,7 +34,7 @@ func TestTataReadinessRequiresVerifiedCurrentSecret(t *testing.T) {
 		pool, mock, err := sqlmock.New()
 		require.NoError(t, err)
 		d := &DB{pool: pool}
-		mock.ExpectQuery("SELECT COALESCE").WithArgs(int64(7), int64(9)).WillReturnRows(sqlmock.NewRows([]string{"ready"}).AddRow(ready))
+		mock.ExpectQuery("SELECT COALESCE").WithArgs(int64(7), int64(9), int64(9)).WillReturnRows(sqlmock.NewRows([]string{"ready"}).AddRow(ready))
 		actual, err := d.TataStreamReady(context.Background(), 7, 9)
 		require.NoError(t, err)
 		require.Equal(t, ready, actual)

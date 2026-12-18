@@ -99,6 +99,7 @@ export default function SuperAdminOrganizations({ apiFetch }) {
         setOrg(row);
         }}>Preview deletion</Button>
         <Button size="small" onClick={() => setAdminOrg(row)}>Manage admins</Button>
+
         <Popconfirm title={row.suspended ? `Reactivate ${row.name}?` : `Suspend ${row.name}?`} onConfirm={() => changeSuspension(row)}>
           <Button size="small" danger={!row.suspended} loading={updating === row.id} disabled={updating !== null || row.retiring}>
             {row.suspended ? 'Reactivate' : 'Suspend'}
@@ -159,6 +160,7 @@ function AdminAccessModal({ org, apiFetch, onClose, onRevoked }) {
   const [username, setUsername] = useState('');
   const [sendInvitation, setSendInvitation] = useState(true);
   const [adminPassword, setAdminPassword] = useState('');
+  const [confirmDelete, setConfirmDelete] = useState(false);
   useEffect(() => {
     const controller = new AbortController();
     apiFetch(`${API_URL}/admin/organizations/${org.id}/admins`, { signal: controller.signal })
@@ -176,9 +178,11 @@ function AdminAccessModal({ org, apiFetch, onClose, onRevoked }) {
   const inviting = mode === 'Add admin';
   const usernameInvalid = Boolean(username.trim()) && !/^[a-z][a-z0-9._-]{2,31}$/.test(username.trim().toLowerCase());
   const renaming = mode === 'Edit name';
+  const deleting = mode === 'Delete admin';
+  const selectedAdmin = admins?.find(admin => admin.id === userID);
   const restoring = mode === 'Restore access';
   const revokingSessions = mode === 'Revoke sessions';
-  const needsSecondAdmin = transferring || mode === 'Revoke access';
+  const needsSecondAdmin = transferring || mode === 'Revoke access' || (deleting && selectedAdmin && !selectedAdmin.inactive);
   async function submit() {
     setBusy(true);
     setError('');
@@ -186,9 +190,9 @@ function AdminAccessModal({ org, apiFetch, onClose, onRevoked }) {
     try {
       const action = resetting ? 'send-password-reset' : transferring ? 'transfer-billing' :
         restoring ? 'restore-access' : revokingSessions ? 'revoke-sessions' : 'revoke-access';
-      const target = inviting ? 'invite' : renaming ? userID : `${userID}/${action}`;
+      const target = inviting ? 'invite' : (renaming || deleting) ? userID : `${userID}/${action}`;
       const res = await apiFetch(`${API_URL}/admin/organizations/${org.id}/admins/${target}`, {
-        method: renaming ? 'PATCH' : 'POST',
+        method: deleting ? 'DELETE' : renaming ? 'PATCH' : 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           password,
@@ -218,16 +222,17 @@ function AdminAccessModal({ org, apiFetch, onClose, onRevoked }) {
     onOk={submit} confirmLoading={busy} cancelButtonProps={{ disabled: busy }}
     okText={resetting ? 'Send reset link' : inviting ? (sendInvitation ? 'Send invitation' : 'Create admin') : renaming ? 'Save name' : mode}
     okButtonProps={{
-      danger: mode === 'Revoke access' || revokingSessions,
+      danger: mode === 'Revoke access' || revokingSessions || deleting,
       disabled: !password || (!inviting && !userID) || (needsSecondAdmin && org.active_admins < 2)
         || (transferring && !replacement) || ((inviting || renaming) && !name.trim()) || (inviting && ((!sendInvitation && !adminPassword) || !email.trim() || usernameInvalid || org.suspended))
-        || (restoring && org.suspended),
+        || (restoring && org.suspended) || (deleting && (!confirmDelete || selectedAdmin?.has_live_subscription)),
     }}>
     <Space direction="vertical" style={{ display: 'flex' }}>
       <Select aria-label="Admin action" style={{ width: '100%' }}
-        options={['Revoke access', 'Restore access', 'Revoke sessions', 'Transfer billing', 'Reset link', 'Add admin', 'Edit name'].map(value => ({ value }))}
+        options={['Revoke access', 'Restore access', 'Revoke sessions', 'Transfer billing', 'Reset link', 'Add admin', 'Edit name', 'Delete admin'].map(value => ({ value }))}
         value={mode} disabled={busy} onChange={value => {
         setMode(value);
+        setConfirmDelete(false);
         setUsername('');
         setAdminPassword('');
         setSendInvitation(true);
@@ -241,20 +246,20 @@ function AdminAccessModal({ org, apiFetch, onClose, onRevoked }) {
       }} />
       {error && <Alert type="error" message={error} showIcon />}
       {notice && <Alert type="success" message={notice} showIcon />}
-      {needsSecondAdmin && org.active_admins < 2 && <Alert type="info" message="The organization must retain an active admin." />}
+      {(needsSecondAdmin || deleting) && org.active_admins < 2 && <Alert type="info" message="The organization must retain an active admin." />}
       {inviting && org.suspended && <Alert type="info" message="Invitations are unavailable while the organization is suspended." />}
       {restoring && org.suspended && <Alert type="info" message="Reactivate the organization before restoring admin access." />}
       {!inviting && <Select virtual={false} aria-label={resetting ? 'Admin to email' : transferring ? 'Current billing admin' : renaming ? 'Admin to edit' : 'Select an admin'}
         placeholder={transferring ? 'Current billing admin' : 'Select an admin'} value={userID}
         loading={admins === null && !error} disabled={busy}
         onChange={id => {
-          setUserID(id); setReplacement(null); setNotice('');
+          setUserID(id); setReplacement(null); setNotice(''); setConfirmDelete(false);
           if (renaming) setName(admins.find(admin => admin.id === id)?.full_name || '');
         }} style={{ width: '100%' }}
-        options={(admins ?? []).filter(admin => Boolean(admin.inactive) === restoring).map(admin => ({
+        options={(admins ?? []).filter(admin => deleting || Boolean(admin.inactive) === restoring).map(admin => ({
           value: admin.id,
           label: admin.has_live_subscription ? `${admin.email}${admin.username ? ` · ${admin.username}` : ''} (active subscription)` : `${admin.email}${admin.username ? ` · ${admin.username}` : ''}`,
-          disabled: needsSecondAdmin && (transferring ? !admin.has_live_subscription : admin.has_live_subscription),
+          disabled: deleting ? admin.has_live_subscription || (!admin.inactive && org.active_admins < 2) : needsSecondAdmin && (transferring ? !admin.has_live_subscription : admin.has_live_subscription),
         }))} />}
       {(inviting || renaming) && <Input aria-label="Display name" placeholder="Display name" maxLength={120}
         disabled={busy} value={name} onChange={e => { setName(e.target.value); setNotice(''); }} />}
@@ -280,6 +285,13 @@ function AdminAccessModal({ org, apiFetch, onClose, onRevoked }) {
           label: admin.has_subscription ? `${admin.email} (subscription exists)` : admin.email,
           disabled: admin.has_subscription,
         }))} />}
+      {deleting && selectedAdmin && <>
+        <Alert type="warning" showIcon message={`Permanently delete ${selectedAdmin.email} from ${org.name}?`}
+          description="This removes the admin login and cannot be undone. Organization data and billing history are retained. Transfer any active subscription and resolve personal provider accounts first." />
+        <Checkbox checked={confirmDelete} disabled={busy} onChange={e => setConfirmDelete(e.target.checked)}>
+          I understand this cannot be undone
+        </Checkbox>
+      </>}
       <Input.Password aria-label="Your current password" placeholder="Your current password" autoComplete="current-password"
         value={password} disabled={busy} onChange={e => setPassword(e.target.value)} />
       <p>{resetting ? 'Emails a one-hour reset link. The password stays unchanged until the admin uses it.' :
@@ -287,6 +299,7 @@ function AdminAccessModal({ org, apiFetch, onClose, onRevoked }) {
           inviting && !sendInvitation ? 'Creates the admin with the password you set, without sending an email. Organization subscription requirements still apply.' :
           inviting ? 'Sending again replaces the pending invitation. The recipient sets their own password. Email login always works; an optional unique username can also be used.' :
           renaming ? 'The sign-in email stays unchanged.' :
+          deleting ? 'The last active admin and protected superadmin accounts cannot be deleted.' :
           restoring ? 'Restores the login without reactivating old sessions.' :
           revokingSessions ? 'Signs the admin out without disabling their account.' :
           'Disables this login without deleting shared organization data.'}</p>

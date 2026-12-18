@@ -51,6 +51,13 @@ func (s *Server) manageSuperAdminTenantAdmin(w http.ResponseWriter, r *http.Requ
 	if actor == nil {
 		return
 	}
+	if r.Pattern == "DELETE /api/admin/organizations/{id}/admins/{user_id}" {
+		if s.writeSuperAdminLifecycleError(w, s.db.DeleteTenantAdmin(r.Context(), orgID, userID, actor.ID, s.cfg.SuperAdminEmail)) {
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"admin_deleted": true})
+		return
+	}
 	switch r.Pattern {
 	case "POST /api/admin/organizations/{id}/admins/{user_id}/restore-access",
 		"POST /api/admin/organizations/{id}/admins/{user_id}/revoke-sessions":

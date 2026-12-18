@@ -210,7 +210,7 @@ func permissionsForRole(role string) []permissionDefinition {
 }
 
 func allPermissionKeys() []string {
-	keys := make([]string, 0, len(permissionCatalog))
+	keys := []string{tataConfigurePermission}
 	for _, p := range permissionCatalog {
 		keys = append(keys, p.Key)
 	}
@@ -243,6 +243,16 @@ func (s *Server) effectivePermissionsForAuth(ac AuthClaims) ([]string, string, b
 	}
 	if user.Role == db.RoleAgent && !hasPermissionKey(perms, "crm.assign") {
 		perms = append(perms, "crm.assign")
+	}
+	// Tata configuration is granted only by Superadmin, outside tenant-editable permissions.
+	if user.Role == db.RoleAdmin {
+		allowed, grantErr := s.db.CanManageTataAccounts(user.ID, user.OrgID)
+		if grantErr != nil {
+			return nil, "", false, grantErr
+		}
+		if allowed {
+			perms = append(perms, tataConfigurePermission)
+		}
 	}
 	return perms, user.Role, custom, nil
 }
