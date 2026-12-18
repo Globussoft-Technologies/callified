@@ -846,7 +846,7 @@ func (d *DB) GetTranscriptByRecordingURL(orgID int64, recordingURL string) (*Tra
 	var ct Transcript
 	err = row.Scan(&ct.ID, &ct.LeadID, &ct.CampaignID, &ct.OrgID, &ct.Transcript, &ct.RecordingURL, &ct.TTSLanguage, &ct.CallDurationS, &ct.CreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
+		return d.getWebSimTranscriptByRecordingURL(orgID, recordingURL)
 	}
 	return &ct, err
 }

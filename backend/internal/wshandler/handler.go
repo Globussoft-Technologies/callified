@@ -107,6 +107,17 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// previously upgrade the WS, fail tts.New() with a buried log warning, and
 	// the sandbox would record audio with no TTS coming back.
 	q := r.URL.Query()
+	var webSimPending *rstore.PendingCallInfo
+	if q.Get("mode") == "web-sim" || strings.HasPrefix(q.Get("stream_sid"), "web_sim_api_") {
+		info, err := h.consumeWebSimSession(r, q)
+		if err != nil {
+			http.Error(w, "invalid or expired web-sim session", http.StatusUnauthorized)
+			return
+		}
+		webSimPending = &info
+		// Only the signed stream identity survives. All settings come from Redis.
+		q = url.Values{"stream_sid": {q.Get("stream_sid")}}
+	}
 	if q.Get("direction") == "inbound" && !strings.HasSuffix(r.URL.Path, "/tata") && q.Get("mode") != "inbound-sim" {
 		http.Error(w, "Invalid inbound stream", http.StatusForbidden)
 		return
@@ -254,6 +265,28 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if d := q.Get("max_call_duration_seconds"); d != "" {
 		fmt.Sscanf(d, "%d", &sess.MaxCallDurationSeconds)
 	}
+	if webSimPending != nil {
+		applyWebSimContext(sess, *webSimPending)
+		if h.db != nil {
+			if err := h.db.SetWebSimSessionStatus(r.Context(), sess.OrgID, sess.StreamSid, "active", ""); err != nil {
+				h.log.Warn("web-sim: mark active failed", zap.Error(err))
+			}
+		}
+	}
+	webSimFinalizationStarted := false
+	if sess.VerifiedWebSim && h.db != nil {
+		defer func() {
+			// An unexpected handler failure must not leave the result API
+			// reporting an active conversation forever.
+			if !webSimFinalizationStarted {
+				cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cleanupCancel()
+				if err := h.db.SetWebSimSessionStatus(cleanupCtx, sess.OrgID, sess.StreamSid, "failed", "The audio session ended before post-call processing could start."); err != nil {
+					h.log.Warn("web-sim: mark interrupted session failed", zap.Error(err))
+				}
+			}
+		}()
+	}
 
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
@@ -261,7 +294,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.sessions.Store(sess.StreamSid, sess)
 	defer func() {
 		// Accumulate talk time and log the call activity for the agent who initiated it.
-		if (sess.UserID > 0 || sess.UserEmail != "") && !sess.CallStart.IsZero() {
+		if h.db != nil && !sess.VerifiedWebSim && (sess.UserID > 0 || sess.UserEmail != "") && !sess.CallStart.IsZero() {
 			userID := sess.UserID
 			orgID := sess.OrgID
 			if userID == 0 {
@@ -308,7 +341,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// gets a DIALING entry — operators only saw CONNECTED + COMPLETED with
 	// empty "()". Emit one here so the activity panel renders the same
 	// 3-event sequence (DIALING → CONNECTED → COMPLETED) as a real dial.
-	if sess.CampaignID > 0 && strings.HasPrefix(streamSid, "web_sim_") {
+	if !sess.VerifiedWebSim && sess.CampaignID > 0 && strings.HasPrefix(streamSid, "web_sim_") {
 		h.store.EmitCampaignEvent(ctx, sess.CampaignID, sess.LeadName, sess.LeadPhone,
 			"dialing", "via web-sim")
 	}
@@ -350,7 +383,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Store the instance on the session so runTTSWorker (which reads it every
 	// sentence) and the greeting dispatch can both use it. Previously this was
 	// a closure variable, but the worker now lives outside this function.
-	if !sess.GeminiLive {
+	if !sess.GeminiLive && !sess.IsBridge {
 		ttsProvider, err := tts.New(sess.TTSProvider, h.ttsKeys)
 		if err != nil {
 			h.log.Warn("TTS provider unavailable", zap.Error(err), zap.String("provider", sess.TTSProvider))
@@ -456,6 +489,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// the URL params already gave us enough.
 	var sttStarted atomic.Bool
 	startSTT := func() {
+		if sess.IsBridge {
+			return
+		}
 		// Idempotent: web-sim invokes this directly at startup; handleStartEvent
 		// invokes it again after Redis hydration if it wasn't fired yet.
 		// Without the atomic gate a stray Exotel "start" event mid-call would
@@ -1036,29 +1072,35 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	sess.StartSTT = startSTT
 
-	// g4: Pipeline orchestrator
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		runPipeline(ctx, sess, h.provider, h.store)
-	}()
+	// Known browser bridges need no AI orchestration or synthesis workers.
+	if !sess.IsBridge {
+		// g4: Pipeline orchestrator
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			runPipeline(ctx, sess, h.provider, h.store)
+		}()
 
-	// g5: TTS worker. Reads the provider from sess.TTSInstance() on each
-	// sentence; the worker no-ops with a warning if no provider is loaded.
-	// Launched unconditionally so that if the provider becomes available
-	// mid-call (e.g. after Redis hydration of a campaign with a different
-	// provider), synthesis resumes without needing to relaunch the worker.
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		runTTSWorker(ctx, sess, h.initiator)
-	}()
+		// g5: TTS worker. Reads the provider from sess.TTSInstance() on each
+		// sentence; the worker no-ops with a warning if no provider is loaded.
+		// Launched unconditionally so that if the provider becomes available
+		// mid-call (e.g. after Redis hydration of a campaign with a different
+		// provider), synthesis resumes without needing to relaunch the worker.
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			runTTSWorker(ctx, sess, h.initiator)
+		}()
+	}
 
 	// Greeting closure — dispatched here for web-sim (we already have the
 	// language from URL params), or from handleStartEvent for Exotel after
 	// Redis hydration finalises the language. Reads sess.TTSInstance() so
 	// it picks up whatever provider was actually configured.
 	sendGreeting := func() {
+		if sess.IsBridge {
+			return
+		}
 		if sess.GeminiLive {
 			sess.TrySetGreeting()
 			return
@@ -1119,6 +1161,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	h.finalizeCall(context.Background(), sess)
+	webSimFinalizationStarted = true
 }
 
 // messageLoop reads WebSocket frames until the connection closes or a "stop"
@@ -1374,6 +1417,17 @@ func normalizeTataFrame(sess *CallSession, event map[string]interface{}) map[str
 }
 
 func (h *Handler) handleStartEvent(ctx context.Context, sess *CallSession, event map[string]interface{}) {
+	if sess.VerifiedWebSim {
+		// The start frame only signals browser readiness. It cannot change the
+		// tenant, stream identity, user, campaign, codec, or billing identity.
+		if sess.StartSTT != nil {
+			sess.StartSTT()
+		}
+		if sess.SendGreeting != nil {
+			sess.SendGreeting()
+		}
+		return
+	}
 	if sess.VerifiedTata != nil {
 		h.handleVerifiedTataStart(ctx, sess, event)
 		return
@@ -1633,7 +1687,7 @@ func (h *Handler) handleStartEvent(ctx context.Context, sess *CallSession, event
 	if sess.IsBridge {
 		sess.bridgeReadyOnce.Do(func() { close(sess.bridgeReady) })
 	}
-	if sess.CampaignID > 0 {
+	if !sess.VerifiedWebSim && sess.CampaignID > 0 {
 		name, phone := h.leadLabel(ctx, sess)
 		h.store.EmitCampaignEvent(ctx, sess.CampaignID, name, phone,
 			"connected", "audio stream opened")
@@ -1655,6 +1709,7 @@ func firstNonEmpty(vals ...string) string {
 func (h *Handler) configureVoicePipeline(sess *CallSession) {
 	if sess.IsBridge {
 		sess.GeminiLive = false
+		sess.SetTTSInstance(nil)
 		return
 	}
 	if !strings.EqualFold(strings.TrimSpace(sess.TTSProvider), "gemini_live") {
@@ -1693,6 +1748,9 @@ func pickStr(m map[string]interface{}, keys ...string) string {
 // publishes lead context). Without this fallback, CONNECTED and COMPLETED
 // events render as "() — COMPLETED" in the activity panel.
 func (h *Handler) leadLabel(ctx context.Context, sess *CallSession) (string, string) {
+	if sess.VerifiedWebSim {
+		return sess.LeadName, sess.LeadPhone
+	}
 	name, phone := sess.LeadName, sess.LeadPhone
 	if name != "" && phone != "" {
 		return name, phone
@@ -2108,7 +2166,7 @@ func (h *Handler) finalizeCall(ctx context.Context, sess *CallSession) {
 	// out the entry. For web-sim calls this is the ONLY event that fires
 	// (web-sim never goes through the Exotel webhook that emits dialing /
 	// no-answer / etc.), so without it the panel stays empty during testing.
-	if sess.CampaignID > 0 {
+	if !sess.VerifiedWebSim && sess.CampaignID > 0 {
 		durS := int(time.Since(sess.CallStart).Seconds())
 		name, phone := h.leadLabel(ctx, sess)
 		h.store.EmitCampaignEvent(ctx, sess.CampaignID, name, phone,
@@ -2123,23 +2181,24 @@ func (h *Handler) finalizeCall(ctx context.Context, sess *CallSession) {
 	}
 
 	req := recording.SaveRequest{
-		StreamSid:   sess.StreamSid,
-		CallSid:     recordingCallSID(sess),
-		LeadID:      sess.LeadID,
-		CampaignID:  sess.CampaignID,
-		OrgID:       sess.OrgID,
-		UserID:      sess.UserID,
-		LeadPhone:   sess.LeadPhone,
-		AgentName:   sess.AgentName,
-		TTSLanguage: sess.TTSLanguage,
-		ChatHistory: sess.HistorySnapshot(),
-		DurationS:   float32(time.Since(sess.CallStart).Seconds()),
-		StereoWav:   wavBytes,
-		GeminiLive:  sess.GeminiLive,
-		IsManual:    sess.IsBridge,
-		SkipCredits: sess.SkipCredits,
-		UserEmail:   sess.UserEmail,
-		IsInbound:   sess.IsInbound,
+		ClientReference: sess.ClientReference,
+		StreamSid:       sess.StreamSid,
+		CallSid:         recordingCallSID(sess),
+		LeadID:          sess.LeadID,
+		CampaignID:      sess.CampaignID,
+		OrgID:           sess.OrgID,
+		UserID:          sess.UserID,
+		LeadPhone:       sess.LeadPhone,
+		AgentName:       sess.AgentName,
+		TTSLanguage:     sess.TTSLanguage,
+		ChatHistory:     sess.HistorySnapshot(),
+		DurationS:       float32(time.Since(sess.CallStart).Seconds()),
+		StereoWav:       wavBytes,
+		GeminiLive:      sess.GeminiLive,
+		IsManual:        sess.IsBridge,
+		SkipCredits:     sess.SkipCredits,
+		UserEmail:       sess.UserEmail,
+		IsInbound:       sess.IsInbound,
 	}
 	go h.recordingSvc.SaveAndAnalyze(ctx, req)
 }

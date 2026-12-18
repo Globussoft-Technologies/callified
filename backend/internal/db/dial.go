@@ -21,11 +21,13 @@ type CallLog struct {
 }
 
 // SaveCallLog inserts a call attempt record. Returns the new row ID.
-func (d *DB) SaveCallLog(leadID, campaignID, orgID, agentUserID int64, callSid, provider, phone, status string) (int64, error) {
+func (d *DB) SaveCallLog(leadID, campaignID, orgID, agentUserID int64, callSid, provider, phone, status string, aiCall ...bool) (int64, error) {
+	// Unknown and legacy callers are never treated as confirmed AI calls.
+	isAI := len(aiCall) == 1 && aiCall[0]
 	res, err := d.pool.Exec(`
-		INSERT INTO call_logs (lead_id, campaign_id, org_id, agent_user_id, call_sid, provider, phone, status)
-		VALUES (?,?,?,?,?,?,?,?)`,
-		leadID, nullInt64(campaignID), orgID, nullInt64(agentUserID), nullString(callSid), provider, phone, status)
+		INSERT INTO call_logs (lead_id, campaign_id, org_id, agent_user_id, call_sid, provider, phone, status, is_ai_call)
+		VALUES (?,?,?,?,?,?,?,?,?)`,
+		leadID, nullInt64(campaignID), orgID, nullInt64(agentUserID), nullString(callSid), provider, phone, status, isAI)
 	if err != nil {
 		return 0, err
 	}

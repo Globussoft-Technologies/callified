@@ -6,7 +6,7 @@
 #
 # Open http://localhost:5173 in your browser during development.
 # Go audio service (go-audio) runs as normal — rebuild it separately with:
-#   docker compose up -d --no-deps --build go-audio
+#   docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --no-deps --build go-audio
 
 services:
 
@@ -38,9 +38,9 @@ services:
     volumes:
       - ./frontend:/app                 # live source mount → HMR sees every file save
       - /app/node_modules               # keep container node_modules, don't overwrite
-    ports:
-      - "5173:5173"                     # replaces prod 80:80
-    command: sh -c "npm install --legacy-peer-deps && npm run dev"
+    ports: !override
+      - "127.0.0.1:5173:5173"
+    command: sh -c "npm ci --legacy-peer-deps && npm run dev -- --host 0.0.0.0"
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:5173/"]
       start_period: 60s

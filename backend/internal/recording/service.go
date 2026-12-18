@@ -23,20 +23,21 @@ import (
 
 // SaveRequest contains all data needed to save and analyze one call.
 type SaveRequest struct {
-	StreamSid   string
-	CallSid     string
-	LeadID      int64
-	CampaignID  int64
-	OrgID       int64
-	UserID      int64
-	LeadPhone   string
-	AgentName   string
-	TTSLanguage string // language the call was synthesised in (hi/mr/bn/gu/pa/ta/te/kn/ml/en)
-	ChatHistory []llm.ChatMessage
-	DurationS   float32
-	StereoWav   []byte // nil → no server-side recording
-	GeminiLive  bool   // verify Live customer transcripts against recorded audio
-	IsManual    bool   // human agent and customer audio, without live AI turns
+	ClientReference string
+	StreamSid       string
+	CallSid         string
+	LeadID          int64
+	CampaignID      int64
+	OrgID           int64
+	UserID          int64
+	LeadPhone       string
+	AgentName       string
+	TTSLanguage     string // language the call was synthesised in (hi/mr/bn/gu/pa/ta/te/kn/ml/en)
+	ChatHistory     []llm.ChatMessage
+	DurationS       float32
+	StereoWav       []byte // nil → no server-side recording
+	GeminiLive      bool   // verify Live customer transcripts against recorded audio
+	IsManual        bool   // human agent and customer audio, without live AI turns
 	// SkipCredits=true: do not deduct this call from the org's prepaid balance.
 	SkipCredits bool
 	// UserEmail is the agent/admin who initiated the call; recordings are saved
@@ -55,6 +56,7 @@ type uploader interface {
 }
 
 type Service struct {
+	demoStore  webSimDemoStore
 	database   *db.DB
 	llm        *llm.Provider
 	dispatcher *webhook.Dispatcher
@@ -91,6 +93,10 @@ func (s *Service) SetNASUploader(u uploader) { s.nas = u }
 func (s *Service) SaveAndAnalyze(ctx context.Context, req SaveRequest) {
 	// Use a background context so cleanup isn't cancelled when the WS connection closes.
 	ctx = context.Background()
+	if strings.HasPrefix(req.StreamSid, "web_sim_api_") {
+		s.saveWebSimDemo(ctx, req)
+		return
+	}
 
 	// Deduct call duration from the org's prepaid credit balance.
 	// Skipped automatically for web-sim calls (CallSid == "") so only real
@@ -364,18 +370,20 @@ func (s *Service) SaveAndAnalyze(ctx context.Context, req SaveRequest) {
 		}
 	}
 
-	// 7. Fire call.completed webhook.
+	// 7. Persist exact-session results before delivering the completion event.
+	completion := map[string]any{
+		"transcript_id":      transcriptID,
+		"lead_id":            req.LeadID,
+		"campaign_id":        req.CampaignID,
+		"duration_s":         req.DurationS,
+		"sentiment":          review.Sentiment,
+		"appointment_booked": review.AppointmentBooked,
+		"call_outcome":       review.CallOutcome,
+		"disposition":        effectiveDispositionCode(disposition),
+	}
+
 	if s.dispatcher != nil {
-		s.dispatcher.Dispatch(ctx, req.OrgID, "call.completed", map[string]any{
-			"transcript_id":      transcriptID,
-			"lead_id":            req.LeadID,
-			"campaign_id":        req.CampaignID,
-			"duration_s":         req.DurationS,
-			"sentiment":          review.Sentiment,
-			"appointment_booked": review.AppointmentBooked,
-			"call_outcome":       review.CallOutcome,
-			"disposition":        effectiveDispositionCode(disposition),
-		})
+		s.dispatcher.Dispatch(ctx, req.OrgID, "call.completed", completion)
 	}
 
 	// 8. Send WA appointment confirmation if appointment was booked.
@@ -561,6 +569,15 @@ The transcript may be in any language (Telugu, Hindi, English, etc.); ALWAYS wri
 Return ONLY valid JSON. No markdown, no explanation. Keep each string under 240 chars.`
 
 func (s *Service) analyzeCall(ctx context.Context, history []llm.ChatMessage, options []db.DispositionOption) (*analysis, error) {
+	return s.analyzeCallWithPrompt(ctx, history, options, analysisSystemPrompt, 1500)
+}
+
+// Demo analysis retains the dial scoring rules while allowing a complete narrative.
+const demoAnalysisSystemPrompt = analysisSystemPrompt + `
+
+DEMO REPORT SUMMARY OVERRIDE: The summary field is exempt from the 240-character limit above. Write a detailed, factual account in 2-3 short paragraphs (roughly 100-180 words when supported by the conversation; up to 1800 characters). Cover the reason for the call, customer needs and questions, agent answers, concerns or objections, the final decision, and agreed next steps including any explicitly confirmed appointment details. Clearly distinguish an agent proposal from a customer agreement. For a short or incomplete call, report only what occurred; do not pad, repeat, invent details, or claim unspoken objections. Other fields and scoring rules remain unchanged. Return the same JSON fields.`
+
+func (s *Service) analyzeCallWithPrompt(ctx context.Context, history []llm.ChatMessage, options []db.DispositionOption, systemPrompt string, maxTokens int32) (*analysis, error) {
 	transcript := formatTranscript(history)
 	allowed := make([]string, 0, len(options))
 	for _, option := range options {
@@ -575,7 +592,7 @@ func (s *Service) analyzeCall(ctx context.Context, history []llm.ChatMessage, op
 	// post-call analysis to fail JSON parsing → all reviews saved with
 	// quality_score=0, sentiment="neutral" defaults. Issue: empty insight
 	// columns in the Call Insights tab.
-	raw, err := s.llm.GenerateResponse(ctx, analysisSystemPrompt, []llm.ChatMessage{userMsg}, 1500)
+	raw, err := s.llm.GenerateResponse(ctx, systemPrompt, []llm.ChatMessage{userMsg}, maxTokens)
 	if err != nil {
 		return nil, err
 	}

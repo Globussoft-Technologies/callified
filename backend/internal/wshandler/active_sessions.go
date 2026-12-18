@@ -38,7 +38,7 @@ func (h *Handler) ActiveSessions() []ActiveSession {
 
 	h.sessions.Range(func(_, v any) bool {
 		sess, ok := v.(*CallSession)
-		if !ok || sess == nil {
+		if !ok || sess == nil || sess.VerifiedWebSim {
 			return true
 		}
 		if _, dup := seen[sess.StreamSid]; dup {
