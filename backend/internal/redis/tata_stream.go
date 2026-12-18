@@ -13,12 +13,13 @@ import (
 
 // TataStreamContext contains only server-verified ownership and call details.
 type TataStreamContext struct {
-	CallID    string          `json:"call_id"`
-	From      string          `json:"from"`
-	To        string          `json:"to"`
-	AccountID int64           `json:"account_id"`
-	Inbound   bool            `json:"inbound"`
-	Pending   PendingCallInfo `json:"pending"`
+	AssignmentVersion int64           `json:"assignment_version,omitempty"`
+	CallID            string          `json:"call_id"`
+	From              string          `json:"from"`
+	To                string          `json:"to"`
+	AccountID         int64           `json:"account_id"`
+	Inbound           bool            `json:"inbound"`
+	Pending           PendingCallInfo `json:"pending"`
 }
 
 func streamTicketKey(token string) string {

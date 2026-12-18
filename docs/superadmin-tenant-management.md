@@ -1,5 +1,75 @@
 # Superadmin tenant management
 
+## Tata outgoing numbers and configuration permissions
+
+Open **More → Platform → Tata Tele Accounts**. Each organization appears once,
+with its active Admin/SuperAdmin emails beneath its name. Search by organization
+name, admin email or admin username; filter All / Assigned / Unassigned.
+Agent and Executive access remains managed by tenant admins.
+
+**Assign account** opens a checkbox list of central Tata account names and DIDs.
+Existing organization assignments are checked. Select or unselect several
+numbers, then **Apply** to save the entire selection atomically. The same number
+may be selected by multiple organizations. Unchecking it removes access only
+from the organization being edited, including its user grants and campaign
+links; other organizations' assignments and calls remain unchanged. A stale
+selection is rejected if another admin saved a different selection meanwhile.
+Close and reopen the dialog to load the latest state.
+
+All admins in an assigned organization can use its central accounts. Admins
+continue to grant Agent and Executive access through the existing user access
+lists. Tenant-facing responses do not reveal central API keys, tokens or stream
+secrets. Tenants cannot edit or rotate central credentials. New calls require
+an active organization assignment. Removing and re-adding a number advances
+that organization's assignment version, so old pending stream tickets cannot
+be reused. Already connected calls retain their original organization and may
+finish, including their normal hangup and billing paths.
+
+**Account List** manages the central credentials and stream security. Add one
+account per DID, generate a stream secret once, configure Tata's Dynamic POST
+endpoint and run its endpoint test. Verification confirms possession of the
+secret, not successful call routing. Shared assignment changes do not rotate
+the secret. Unselect a number from every organization before deleting it.
+
+For outgoing streaming, the authenticated carrier request identifies the
+account and destination. The server-owned Redis reservation resolves the
+calling organization; carrier/client JSON cannot choose it. Tickets include
+that organization's assignment version. Pending calls to the same destination
+on a shared account are serialized because Tata's dynamic callback does not
+supply an independently authenticated organization identifier. Calls to
+different destinations can use the same account across organizations, subject
+to Tata's channel limits. Redis is required for this flow.
+
+**Platform → Tata Tele Accounts → Allow own Tata setup** is one checkbox per
+organization and saves automatically. Checked lets all active organization
+Admins add and configure their own outgoing Tata credentials and DIDs.
+Unchecked means only superadmin can configure outgoing Tata setup. Shared central
+credentials always remain managed by superadmin. The lock does not change
+calling access or admins' existing management of Agent and Executive access.
+Inbound Tata and other providers retain their existing flows. Admins should
+refresh their session/page after access changes.
+
+`20261215_tata_org_setup_lock.sql` adds the organization lock, enabled by
+default. Legacy per-admin grants are retained in the database but ignored;
+superadmin must check Allow own Tata setup to enable its admins. This avoids
+silently expanding an old individual grant to every admin in the organization.
+
+Deploy frontend and backend together. Startup ensures the management columns
+and tables from `20261215_tata_account_management.sql`, then creates
+`tata_account_organizations` and transactionally migrates legacy exclusive
+central assignments using `20261215_tata_shared_assignments.sql`. Existing
+secrets and assignment versions are preserved. Central credentials remain in
+`org_exotel_accounts` with `org_id=0`; active membership and per-organization
+versions live in the assignment table. Inactive rows retain their version so
+repeated startup cannot resurrect access. Assignment changes and audit events
+commit together. The organization picker does not depend on credit balances.
+
+To test sharing, migration, concurrent edits, rollback, stream ownership and
+Agent/Executive access on MySQL, create a fresh disposable database named
+`callified_tata_test`, set `TATA_MANAGEMENT_TEST_DSN`, and run
+`go test ./internal/db -run TestTataManagementMySQL -count=1` from `backend/`.
+The fixture creates synthetic accounts and must not target production.
+
 The Organizations tab identifies tenants by organization ID. Superadmin can
 create and rename organizations, open a summary of members, campaigns, call
 transcripts, provider accounts and billing, and manage admins. New organizations
@@ -84,6 +154,22 @@ accounts. It refuses to overwrite an existing subscription. It preserves plan,
 expiry, subscription ID, billing contact and credit balance, applies the
 manual-plan UI restriction when applicable, and commits the ownership
 change and audit event in the same transaction.
+
+## Delete admin
+
+Manage admins includes **Delete admin** for active and inactive tenant admins.
+It requires the operator's current password and explicit confirmation in the UI.
+The server rejects self-deletion, protected identities, removal of the last
+active admin, live subscription ownership, and personal provider accounts.
+Transfer billing and resolve personal provider accounts before deletion.
+
+Deletion removes only the selected organization's login, its username and reset
+links. Organization data, shared numbers, credits, subscription history and
+audit records are retained. Session invalidation and deletion commit with their
+audit entries; an audit failure rolls the entire operation back. A hashed
+identity audit marker also rejects legacy tokens without user IDs if the email
+is later registered again. Concurrent deletions serialize on the organization
+so it retains an active admin. The action is available to Superadmin only.
 
 ## Admin onboarding
 

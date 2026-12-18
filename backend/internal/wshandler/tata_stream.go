@@ -61,6 +61,14 @@ func (h *Handler) handleVerifiedTataStart(ctx context.Context, sess *CallSession
 	if sess.TataStartVerified {
 		return
 	}
+	if h.db != nil && !sess.VerifiedTata.Inbound {
+		info := sess.VerifiedTata
+		owned, err := h.db.TataAccountBelongsToOrg(ctx, info.AccountID, info.Pending.OrgID, info.AssignmentVersion)
+		if err != nil || !owned {
+			sess.WS.Close()
+			return
+		}
+	}
 	if validateTataStart(sess.VerifiedTata, event) != nil {
 		sess.WS.Close()
 		return

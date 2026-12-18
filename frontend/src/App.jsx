@@ -37,6 +37,7 @@ import CallRecordingPage from './pages/CallRecordingPage';
 import CampaignProgressPage from './pages/CampaignProgressPage';
 import LeadCallStatusReportPage from './pages/LeadCallStatusReportPage';
 import SubscriptionsPage from './pages/SubscriptionsPage';
+import SuperAdminTataAccounts from './pages/SuperAdminTataAccounts';
 import FeatureFlagsPage from './pages/FeatureFlagsPage';
 import RequireRole from './components/RequireRole';
 import './index.css';
@@ -66,7 +67,7 @@ export default function App() {
 
   // RBAC Global State
   const userRole = currentUser?.role || 'Agent';
-  const canManageProviderAccounts = ['Admin', 'SuperAdmin'].includes(userRole) && hasPermission('provider_accounts.global') && !hideAiFeatures;
+  const canManageProviderAccounts = ['Admin', 'SuperAdmin'].includes(userRole) && (hasPermission('provider_accounts.global') || hasPermission('provider_accounts.tata_outbound')) && !hideAiFeatures;
 
   const [campaigns, setCampaigns] = useState([]);
   const [campaignsReady, setCampaignsReady] = useState(false);
@@ -306,6 +307,11 @@ export default function App() {
         <Route path="/subscriptions" element={
           <RequireRole allow={['Admin', 'SuperAdmin']}>
             <SubscriptionsPage apiFetch={apiFetch} />
+          </RequireRole>
+        } />
+        <Route path="/tata-accounts" element={
+          <RequireRole allow={['Admin', 'SuperAdmin']}>
+            <SuperAdminTataAccounts />
           </RequireRole>
         } />
         <Route path="/feature-flags" element={

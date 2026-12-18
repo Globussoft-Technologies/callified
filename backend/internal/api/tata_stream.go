@@ -22,15 +22,13 @@ func tataSecretHash(secret string) string {
 	return hex.EncodeToString(v[:])
 }
 func (s *Server) rotateTataStreamSecret(w http.ResponseWriter, r *http.Request) {
-	ac := getAuth(r)
 	id, err := parseID(r, "id")
 	if err != nil {
 		writeError(w, 400, "invalid id")
 		return
 	}
-	account, err := s.db.GetOrgExotelAccountByID(id, ac.OrgID)
-	if err != nil || account == nil {
-		writeError(w, 404, "account not found")
+	account := s.configurableProviderAccount(w, r, id)
+	if account == nil {
 		return
 	}
 	b := make([]byte, 32)
@@ -39,7 +37,7 @@ func (s *Server) rotateTataStreamSecret(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	secret := hex.EncodeToString(b)
-	if err = s.db.SetTataStreamSecret(id, ac.OrgID, tataSecretHash(secret)); err != nil {
+	if err = s.db.SetTataStreamSecret(id, account.OrgID, tataSecretHash(secret)); err != nil {
 		writeError(w, 400, "cannot configure Tata account")
 		return
 	}
@@ -91,6 +89,10 @@ func (s *Server) tataStreamURL(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 409, "secret changed; verify again")
 		return
 	}
+	if account.OrgID <= 0 && !account.IsCentral {
+		writeError(w, 409, "Tata number is not assigned to an organization")
+		return
+	}
 	s.resolveTataStreamURL(ctx, w, r, account)
 }
 func (s *Server) resolveTataStreamURL(ctx context.Context, w http.ResponseWriter, r *http.Request, account *db.OrgExotelAccount) {
@@ -133,12 +135,31 @@ func (s *Server) resolveTataStreamURL(ctx context.Context, w http.ResponseWriter
 	pending := rstore.PendingCallInfo{OrgID: account.OrgID, Phone: body.From, ExotelAccountID: account.ID}
 	if !inbound {
 		pending, err = s.store.GetTataDial(ctx, account.ID, body.To)
-		if err != nil || pending.OrgID != account.OrgID {
+		if err != nil || pending.OrgID <= 0 {
+			writeError(w, 409, "no matching outbound call")
+			return
+		}
+		if account.IsCentral {
+			// The authenticated carrier identifies the account and destination. The
+			// server-owned reservation identifies the calling organization, never JSON.
+			owned, ownershipErr := s.db.TataAccountBelongsToOrg(ctx, account.ID, pending.OrgID, pending.TataAssignmentVersion)
+			if ownershipErr != nil || !owned {
+				writeError(w, 409, "account is no longer assigned to the calling organization")
+				return
+			}
+			if !s.allowOrganizationRequest(w, r, pending.OrgID) {
+				return
+			}
+		} else if pending.OrgID != account.OrgID || pending.TataAssignmentVersion != account.AssignmentVersion {
 			writeError(w, 409, "no matching outbound call")
 			return
 		}
 	}
-	info := rstore.TataStreamContext{CallID: body.CallID, From: body.From, To: body.To, AccountID: account.ID, Inbound: inbound, Pending: pending}
+	version := account.AssignmentVersion
+	if account.IsCentral {
+		version = pending.TataAssignmentVersion
+	}
+	info := rstore.TataStreamContext{AssignmentVersion: version, CallID: body.CallID, From: body.From, To: body.To, AccountID: account.ID, Inbound: inbound, Pending: pending}
 	ticket, err := s.store.IssueTataStreamTicket(ctx, info)
 	if err != nil {
 		writeError(w, 503, "stream unavailable")
@@ -172,7 +193,11 @@ func (s *Server) tataStreamReadiness(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 400, "invalid id")
 		return
 	}
-	ready, err := s.db.TataStreamReady(r.Context(), id, getAuth(r).OrgID)
+	account := s.configurableProviderAccount(w, r, id)
+	if account == nil {
+		return
+	}
+	ready, err := s.db.TataStreamReady(r.Context(), id, account.OrgID)
 	if err != nil {
 		writeError(w, 404, "Tata account not found")
 		return

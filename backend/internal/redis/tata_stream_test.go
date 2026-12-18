@@ -2,6 +2,7 @@ package redis
 
 import (
 	"context"
+	"fmt"
 	"github.com/alicebob/miniredis/v2"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
@@ -126,4 +127,29 @@ func TestTataAccountReservationsAreIsolated(t *testing.T) {
 	got, err := s.GetTataDial(ctx, 4, b.Phone)
 	require.NoError(t, err)
 	require.Equal(t, int64(3), got.OrgID)
+}
+
+func TestSharedTataAccountKeepsCallingOrganizationsSeparate(t *testing.T) {
+	s, _ := streamTestStore(t)
+	ctx := context.Background()
+	first := PendingCallInfo{OrgID: 9, ExotelAccountID: 7, Phone: "9999000001", TataAssignmentVersion: 3}
+	second := PendingCallInfo{OrgID: 12, ExotelAccountID: 7, Phone: "9999000002", TataAssignmentVersion: 1}
+	require.NoError(t, s.ReserveTataDial(ctx, &first))
+	require.NoError(t, s.ReserveTataDial(ctx, &second))
+	// The carrier callback has account + destination, not a trusted tenant ID.
+	// An overlapping dial to the same destination must remain unambiguous.
+	collision := PendingCallInfo{OrgID: 12, ExotelAccountID: 7, Phone: first.Phone}
+	require.Error(t, s.ReserveTataDial(ctx, &collision))
+	for i, p := range []PendingCallInfo{first, second} {
+		resolved, err := s.GetTataDial(ctx, 7, p.Phone)
+		require.NoError(t, err)
+		require.Equal(t, p.OrgID, resolved.OrgID)
+		info := TataStreamContext{AccountID: 7, CallID: fmt.Sprintf("shared-%d", i), AssignmentVersion: p.TataAssignmentVersion, Pending: resolved}
+		token, err := s.IssueTataStreamTicket(ctx, info)
+		require.NoError(t, err)
+		verified, err := s.ConsumeTataStreamTicket(ctx, token)
+		require.NoError(t, err)
+		require.Equal(t, p.OrgID, verified.Pending.OrgID)
+		require.Equal(t, p.TataAssignmentVersion, verified.AssignmentVersion)
+	}
 }

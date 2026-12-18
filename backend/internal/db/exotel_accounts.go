@@ -77,29 +77,33 @@ func (d *DB) EnsureUserAllowedExotelAccountsTable() error {
 // with different providers / sub-accounts, and individual agents can use their own
 // credentials for calls they place personally.
 type OrgExotelAccount struct {
-	ID         int64  `json:"id"`
-	OrgID      int64  `json:"org_id"`
-	UserID     *int64 `json:"user_id,omitempty"`
-	Provider   string `json:"provider"` // "exotel" or "twilio"
-	Name       string `json:"name"`
-	APIKey     string `json:"api_key"`    // Exotel: API Key   | Twilio: Auth Token
-	APIToken   string `json:"api_token"`  // Exotel: API Token | Twilio: API Key SID (SK…)
-	APISecret  string `json:"api_secret"` // Twilio only: API Secret
-	AccountSID string `json:"account_sid"`
-	CallerID   string `json:"caller_id"` // Exotel: Caller ID | Twilio: Phone Number
-	AppID      string `json:"app_id"`    // Exotel: App ID    | Twilio: TwiML App SID
-	AppType    string `json:"app_type"`  // Exotel: 'exoml' (legacy XML) or 'voicebot' (AgentStream JSON)
-	Direction  string `json:"direction"` // "outbound" or "inbound"
-	Region     string `json:"region"`    // Exotel region: in, us, sg, etc.
-	Subdomain  string `json:"subdomain"` // Exotel account subdomain override
-	CreatedAt  string `json:"created_at"`
+	ID                int64   `json:"id"`
+	AssignmentVersion int64   `json:"-"`
+	AssignedOrgIDs    []int64 `json:"assigned_org_ids,omitempty"`
+	IsCentral         bool    `json:"is_central"`
+	CanConfigure      bool    `json:"can_configure"`
+	OrgID             int64   `json:"org_id"`
+	UserID            *int64  `json:"user_id,omitempty"`
+	Provider          string  `json:"provider"` // "exotel" or "twilio"
+	Name              string  `json:"name"`
+	APIKey            string  `json:"api_key"`    // Exotel: API Key   | Twilio: Auth Token
+	APIToken          string  `json:"api_token"`  // Exotel: API Token | Twilio: API Key SID (SK…)
+	APISecret         string  `json:"api_secret"` // Twilio only: API Secret
+	AccountSID        string  `json:"account_sid"`
+	CallerID          string  `json:"caller_id"` // Exotel: Caller ID | Twilio: Phone Number
+	AppID             string  `json:"app_id"`    // Exotel: App ID    | Twilio: TwiML App SID
+	AppType           string  `json:"app_type"`  // Exotel: 'exoml' (legacy XML) or 'voicebot' (AgentStream JSON)
+	Direction         string  `json:"direction"` // "outbound" or "inbound"
+	Region            string  `json:"region"`    // Exotel region: in, us, sg, etc.
+	Subdomain         string  `json:"subdomain"` // Exotel account subdomain override
+	CreatedAt         string  `json:"created_at"`
 }
 
-func scanOrgExotelAccount(rows *sql.Rows, a *OrgExotelAccount) error {
+func scanOrgExotelAccount(rows interface{ Scan(...any) error }, a *OrgExotelAccount) error {
 	var userID sql.NullInt64
 	err := rows.Scan(&a.ID, &a.OrgID, &userID, &a.Provider, &a.Name, &a.APIKey, &a.APIToken,
 		&a.APISecret, &a.AccountSID, &a.CallerID, &a.AppID, &a.AppType, &a.Direction,
-		&a.Region, &a.Subdomain, &a.CreatedAt)
+		&a.Region, &a.Subdomain, &a.CreatedAt, &a.IsCentral, &a.AssignmentVersion)
 	if err != nil {
 		return err
 	}
@@ -113,14 +117,14 @@ func orgExotelAccountSelectColumns() string {
 	return `id, org_id, user_id, COALESCE(provider,'exotel'), name, api_key, api_token,
 		COALESCE(api_secret,''), account_sid, caller_id,
 		COALESCE(app_id,''), COALESCE(app_type,'exoml'), COALESCE(direction,'outbound'),
-		COALESCE(region,''), COALESCE(subdomain,''), DATE_FORMAT(created_at,'%Y-%m-%d %H:%i:%s')`
+		COALESCE(region,''), COALESCE(subdomain,''), DATE_FORMAT(created_at,'%Y-%m-%d %H:%i:%s'), is_central, assignment_version`
 }
 
 // GetOrgExotelAccounts returns org-level provider accounts for an org (user_id IS NULL).
 func (d *DB) GetOrgExotelAccounts(orgID int64) ([]OrgExotelAccount, error) {
 	rows, err := d.pool.Query(`
 		SELECT `+orgExotelAccountSelectColumns()+`
-		FROM org_exotel_accounts WHERE org_id=? AND user_id IS NULL ORDER BY id ASC`, orgID)
+		FROM org_exotel_accounts WHERE `+orgProviderScopeSQL+` AND user_id IS NULL ORDER BY id ASC`, orgID, orgID)
 	if err != nil {
 		return nil, err
 	}
@@ -133,7 +137,21 @@ func (d *DB) GetOrgExotelAccounts(orgID int64) ([]OrgExotelAccount, error) {
 		}
 		list = append(list, a)
 	}
-	return list, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	rows.Close()
+	visible := make([]OrgExotelAccount, 0, len(list))
+	for _, a := range list {
+		if err := d.hydrateSharedAccount(&a, orgID); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				continue
+			}
+			return nil, err
+		}
+		visible = append(visible, a)
+	}
+	return visible, nil
 }
 
 // GetOrgExotelAccountByID fetches a single org-level account, scoping to orgID.
@@ -142,10 +160,10 @@ func (d *DB) GetOrgExotelAccountByID(id, orgID int64) (*OrgExotelAccount, error)
 	var userID sql.NullInt64
 	err := d.pool.QueryRow(`
 		SELECT `+orgExotelAccountSelectColumns()+`
-		FROM org_exotel_accounts WHERE id=? AND org_id=? AND user_id IS NULL`, id, orgID).
+		FROM org_exotel_accounts WHERE id=? AND `+orgProviderScopeSQL+` AND user_id IS NULL`, id, orgID, orgID).
 		Scan(&a.ID, &a.OrgID, &userID, &a.Provider, &a.Name, &a.APIKey, &a.APIToken,
 			&a.APISecret, &a.AccountSID, &a.CallerID, &a.AppID, &a.AppType, &a.Direction,
-			&a.Region, &a.Subdomain, &a.CreatedAt)
+			&a.Region, &a.Subdomain, &a.CreatedAt, &a.IsCentral, &a.AssignmentVersion)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -155,21 +173,28 @@ func (d *DB) GetOrgExotelAccountByID(id, orgID int64) (*OrgExotelAccount, error)
 	if userID.Valid {
 		a.UserID = &userID.Int64
 	}
+	if err := d.hydrateSharedAccount(a, orgID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, err
+	}
 	return a, nil
 }
 
 // CreateOrgExotelAccount inserts a new org-level account and returns its ID.
-func (d *DB) CreateOrgExotelAccount(orgID int64, provider, name, apiKey, apiToken, apiSecret, accountSID, callerID, appID, appType, direction, region, subdomain string) (int64, error) {
+func (d *DB) CreateOrgExotelAccount(orgID int64, provider, name, apiKey, apiToken, apiSecret, accountSID, callerID, appID, appType, direction, region, subdomain string, central ...bool) (int64, error) {
 	if appType == "" {
 		appType = "exoml"
 	}
 	if direction == "" {
 		direction = "outbound"
 	}
+	isCentral := len(central) > 0 && central[0]
 	res, err := d.pool.Exec(`
-		INSERT INTO org_exotel_accounts (org_id, user_id, provider, name, api_key, api_token, api_secret, account_sid, caller_id, app_id, app_type, direction, region, subdomain)
-		VALUES (?,NULL,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		orgID, provider, name, apiKey, apiToken, apiSecret, accountSID, callerID, appID, appType, direction, region, subdomain)
+		INSERT INTO org_exotel_accounts (org_id, user_id, provider, name, api_key, api_token, api_secret, account_sid, caller_id, app_id, app_type, direction, region, subdomain, is_central)
+		VALUES (?,NULL,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		orgID, provider, name, apiKey, apiToken, apiSecret, accountSID, callerID, appID, appType, direction, region, subdomain, isCentral)
 	if err != nil {
 		return 0, err
 	}
@@ -177,25 +202,52 @@ func (d *DB) CreateOrgExotelAccount(orgID int64, provider, name, apiKey, apiToke
 }
 
 // UpdateOrgExotelAccount updates all mutable fields on an existing org-level account.
-func (d *DB) UpdateOrgExotelAccount(id, orgID int64, provider, name, apiKey, apiToken, apiSecret, accountSID, callerID, appID, appType, direction, region, subdomain string) error {
+func (d *DB) UpdateOrgExotelAccount(id, orgID int64, provider, name, apiKey, apiToken, apiSecret, accountSID, callerID, appID, appType, direction, region, subdomain string, central ...bool) error {
 	if appType == "" {
 		appType = "exoml"
 	}
 	if direction == "" {
 		direction = "outbound"
 	}
+	isCentral := len(central) > 0 && central[0]
 	_, err := d.pool.Exec(`
 		UPDATE org_exotel_accounts
 		SET provider=?, name=?, api_key=?, api_token=?, api_secret=?, account_sid=?, caller_id=?, app_id=?, app_type=?, direction=?, region=?, subdomain=?
-		WHERE id=? AND org_id=? AND user_id IS NULL`,
-		provider, name, apiKey, apiToken, apiSecret, accountSID, callerID, appID, appType, direction, region, subdomain, id, orgID)
+		WHERE id=? AND org_id=? AND user_id IS NULL AND is_central=?`,
+		provider, name, apiKey, apiToken, apiSecret, accountSID, callerID, appID, appType, direction, region, subdomain, id, orgID, isCentral)
 	return err
 }
 
 // DeleteOrgExotelAccount removes an org-level account, scoping the delete to orgID.
-func (d *DB) DeleteOrgExotelAccount(id, orgID int64) error {
-	_, err := d.pool.Exec(`DELETE FROM org_exotel_accounts WHERE id=? AND org_id=? AND user_id IS NULL`, id, orgID)
-	return err
+func (d *DB) DeleteOrgExotelAccount(id, orgID int64, central ...bool) error {
+	isCentral := len(central) > 0 && central[0]
+	if !isCentral {
+		_, err := d.pool.Exec(`DELETE FROM org_exotel_accounts WHERE id=? AND org_id=? AND user_id IS NULL AND is_central=0`, id, orgID)
+		return err
+	}
+	// Apply locks the same account row before changing memberships. Check active
+	// grants only after acquiring that lock, so a concurrent Apply cannot lose it.
+	tx, err := d.pool.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var lockedID int64
+	if err := tx.QueryRow(`SELECT id FROM org_exotel_accounts WHERE id=? AND org_id=? AND user_id IS NULL AND is_central=1 FOR UPDATE`, id, orgID).Scan(&lockedID); err != nil {
+		return err
+	}
+	var assignedOrg int64
+	err = tx.QueryRow(`SELECT org_id FROM tata_account_organizations WHERE account_id=? AND active=1 LIMIT 1 FOR UPDATE`, id).Scan(&assignedOrg)
+	if err == nil {
+		return ErrTataAccountAssigned
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if _, err = tx.Exec(`DELETE FROM org_exotel_accounts WHERE id=? AND org_id=? AND is_central=1`, id, orgID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // GetUserExotelAccounts returns provider accounts owned by a specific user within an org.
@@ -227,7 +279,7 @@ func (d *DB) GetUserExotelAccountByID(id, userID, orgID int64) (*OrgExotelAccoun
 		FROM org_exotel_accounts WHERE id=? AND user_id=? AND org_id=?`, id, userID, orgID).
 		Scan(&a.ID, &a.OrgID, &uid, &a.Provider, &a.Name, &a.APIKey, &a.APIToken,
 			&a.APISecret, &a.AccountSID, &a.CallerID, &a.AppID, &a.AppType,
-			&a.Direction, &a.Region, &a.Subdomain, &a.CreatedAt)
+			&a.Direction, &a.Region, &a.Subdomain, &a.CreatedAt, &a.IsCentral, &a.AssignmentVersion)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -287,10 +339,10 @@ func (d *DB) GetExotelAccountByIDInOrg(id, orgID int64) (*OrgExotelAccount, erro
 	var userID sql.NullInt64
 	err := d.pool.QueryRow(`
 		SELECT `+orgExotelAccountSelectColumns()+`
-		FROM org_exotel_accounts WHERE id=? AND org_id=?`, id, orgID).
+		FROM org_exotel_accounts WHERE id=? AND `+orgProviderScopeSQL, id, orgID, orgID).
 		Scan(&a.ID, &a.OrgID, &userID, &a.Provider, &a.Name, &a.APIKey, &a.APIToken,
 			&a.APISecret, &a.AccountSID, &a.CallerID, &a.AppID, &a.AppType,
-			&a.Direction, &a.Region, &a.Subdomain, &a.CreatedAt)
+			&a.Direction, &a.Region, &a.Subdomain, &a.CreatedAt, &a.IsCentral, &a.AssignmentVersion)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -299,6 +351,12 @@ func (d *DB) GetExotelAccountByIDInOrg(id, orgID int64) (*OrgExotelAccount, erro
 	}
 	if userID.Valid {
 		a.UserID = &userID.Int64
+	}
+	if err := d.hydrateSharedAccount(a, orgID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, err
 	}
 	return a, nil
 }
@@ -328,7 +386,7 @@ func (d *DB) GetInboundTataAccountByDID(did string) (*OrgExotelAccount, error) {
 		SELECT id, org_id, COALESCE(provider,'tata'), name, api_key, api_token,
 		       COALESCE(api_secret,''), account_sid, caller_id,
 		       COALESCE(app_id,''), COALESCE(app_type,'exoml'), COALESCE(direction,'inbound'),
-		       COALESCE(region,''), COALESCE(subdomain,''), DATE_FORMAT(created_at,'%Y-%m-%d %H:%i:%s')
+		       COALESCE(region,''), COALESCE(subdomain,''), DATE_FORMAT(created_at,'%Y-%m-%d %H:%i:%s'), is_central, assignment_version
 		FROM org_exotel_accounts
 		WHERE provider IN ('tata','smartflo','tata_tele')
 		  AND COALESCE(direction,'outbound')='inbound'
@@ -337,7 +395,7 @@ func (d *DB) GetInboundTataAccountByDID(did string) (*OrgExotelAccount, error) {
 		LIMIT 1`, did).
 		Scan(&a.ID, &a.OrgID, &a.Provider, &a.Name, &a.APIKey, &a.APIToken,
 			&a.APISecret, &a.AccountSID, &a.CallerID, &a.AppID, &a.AppType, &a.Direction,
-			&a.Region, &a.Subdomain, &a.CreatedAt)
+			&a.Region, &a.Subdomain, &a.CreatedAt, &a.IsCentral, &a.AssignmentVersion)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -355,18 +413,19 @@ func (d *DB) GetOrgExotelAccountCreds(accountID, orgID int64) (ExotelCreds, erro
 		return ExotelCreds{}, err
 	}
 	return ExotelCreds{
-		AccountID:  a.ID,
-		Provider:   a.Provider,
-		APIKey:     a.APIKey,
-		APIToken:   a.APIToken,
-		APISecret:  a.APISecret,
-		AccountSID: a.AccountSID,
-		CallerID:   a.CallerID,
-		AppID:      a.AppID,
-		AppType:    a.AppType,
-		Direction:  a.Direction,
-		Region:     a.Region,
-		Subdomain:  a.Subdomain,
+		AccountID:         a.ID,
+		AssignmentVersion: a.AssignmentVersion,
+		Provider:          a.Provider,
+		APIKey:            a.APIKey,
+		APIToken:          a.APIToken,
+		APISecret:         a.APISecret,
+		AccountSID:        a.AccountSID,
+		CallerID:          a.CallerID,
+		AppID:             a.AppID,
+		AppType:           a.AppType,
+		Direction:         a.Direction,
+		Region:            a.Region,
+		Subdomain:         a.Subdomain,
 	}, nil
 }
 
@@ -385,18 +444,19 @@ func (d *DB) GetUserExotelAccountCreds(userID, orgID int64) (ExotelCreds, error)
 	}
 	a := accounts[0]
 	return ExotelCreds{
-		AccountID:  a.ID,
-		Provider:   a.Provider,
-		APIKey:     a.APIKey,
-		APIToken:   a.APIToken,
-		APISecret:  a.APISecret,
-		AccountSID: a.AccountSID,
-		CallerID:   a.CallerID,
-		AppID:      a.AppID,
-		AppType:    a.AppType,
-		Direction:  a.Direction,
-		Region:     a.Region,
-		Subdomain:  a.Subdomain,
+		AccountID:         a.ID,
+		AssignmentVersion: a.AssignmentVersion,
+		Provider:          a.Provider,
+		APIKey:            a.APIKey,
+		APIToken:          a.APIToken,
+		APISecret:         a.APISecret,
+		AccountSID:        a.AccountSID,
+		CallerID:          a.CallerID,
+		AppID:             a.AppID,
+		AppType:           a.AppType,
+		Direction:         a.Direction,
+		Region:            a.Region,
+		Subdomain:         a.Subdomain,
 	}, nil
 }
 
@@ -406,18 +466,19 @@ func accountToCreds(a *OrgExotelAccount) ExotelCreds {
 		return ExotelCreds{}
 	}
 	return ExotelCreds{
-		AccountID:  a.ID,
-		Provider:   a.Provider,
-		APIKey:     a.APIKey,
-		APIToken:   a.APIToken,
-		APISecret:  a.APISecret,
-		AccountSID: a.AccountSID,
-		CallerID:   a.CallerID,
-		AppID:      a.AppID,
-		AppType:    a.AppType,
-		Direction:  a.Direction,
-		Region:     a.Region,
-		Subdomain:  a.Subdomain,
+		AccountID:         a.ID,
+		AssignmentVersion: a.AssignmentVersion,
+		Provider:          a.Provider,
+		APIKey:            a.APIKey,
+		APIToken:          a.APIToken,
+		APISecret:         a.APISecret,
+		AccountSID:        a.AccountSID,
+		CallerID:          a.CallerID,
+		AppID:             a.AppID,
+		AppType:           a.AppType,
+		Direction:         a.Direction,
+		Region:            a.Region,
+		Subdomain:         a.Subdomain,
 	}
 }
 
@@ -467,39 +528,60 @@ func (d *DB) SetUserAllowedExotelAccountIDs(userID, orgID int64, accountIDs []in
 	}
 	defer tx.Rollback()
 
-	// Remove existing allowed entries.
+	// Lock the target and accounts before changing grants, so a concurrent
+	// central reassignment cannot leave grants belonging to the previous tenant.
+	var targetID int64
+	if err := tx.QueryRow(`SELECT id FROM users WHERE id=? AND org_id=? FOR UPDATE`, userID, orgID).Scan(&targetID); err != nil {
+		return err
+	}
+	if len(accountIDs) > 0 {
+		placeholders := make([]string, len(accountIDs))
+		args := make([]any, 0, len(accountIDs)+1)
+		for i, id := range accountIDs {
+			placeholders[i] = "?"
+			args = append(args, id)
+		}
+		rows, err := tx.Query(fmt.Sprintf(`SELECT id,is_central,org_id FROM org_exotel_accounts WHERE id IN (%s) AND user_id IS NULL ORDER BY id FOR UPDATE`, strings.Join(placeholders, ",")), args...)
+		if err != nil {
+			return err
+		}
+		count := 0
+		shared := []int64{}
+		for rows.Next() {
+			var id, owner int64
+			var central bool
+			if err := rows.Scan(&id, &central, &owner); err != nil {
+				rows.Close()
+				return err
+			}
+			if central {
+				shared = append(shared, id)
+			} else if owner != orgID {
+				rows.Close()
+				return errors.New("one or more accounts do not belong to this org")
+			}
+			count++
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return err
+		}
+		if count != len(accountIDs) {
+			return errors.New("one or more accounts do not belong to this org")
+		}
+		for _, id := range shared {
+			var version int64
+			if err := tx.QueryRow(`SELECT assignment_version FROM tata_account_organizations WHERE account_id=? AND org_id=? AND active=1 FOR UPDATE`, id, orgID).Scan(&version); err != nil {
+				return fmt.Errorf("shared account is not assigned to this organization: %w", err)
+			}
+		}
+	}
 	if _, err := tx.Exec(`DELETE FROM user_allowed_exotel_accounts WHERE user_id=?`, userID); err != nil {
 		return err
 	}
-
-	if len(accountIDs) == 0 {
-		return tx.Commit()
-	}
-
-	// Verify the requested IDs belong to the same org.
-	placeholders := make([]string, len(accountIDs))
-	args := make([]any, 0, len(accountIDs)+1)
-	for i, id := range accountIDs {
-		placeholders[i] = "?"
-		args = append(args, id)
-	}
-	args = append(args, orgID)
-	var validCount int64
-	countQuery := fmt.Sprintf(`
-		SELECT COUNT(*) FROM org_exotel_accounts
-		WHERE id IN (%s) AND org_id=? AND user_id IS NULL`, strings.Join(placeholders, ","))
-	if err := tx.QueryRow(countQuery, args...).Scan(&validCount); err != nil {
-		return err
-	}
-	if int(validCount) != len(accountIDs) {
-		return errors.New("one or more accounts do not belong to this org")
-	}
-
-	// Insert new allowed entries.
 	for _, id := range accountIDs {
-		if _, err := tx.Exec(`
-			INSERT INTO user_allowed_exotel_accounts (user_id, exotel_account_id) VALUES (?,?)`,
-			userID, id); err != nil {
+		if _, err := tx.Exec(`INSERT INTO user_allowed_exotel_accounts (user_id,exotel_account_id) VALUES (?,?)`, userID, id); err != nil {
 			return err
 		}
 	}

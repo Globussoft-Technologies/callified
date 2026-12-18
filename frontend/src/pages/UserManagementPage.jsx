@@ -372,7 +372,6 @@ export default function UserManagementPage({ apiFetch, API_URL, currentUser }) {
                   <Field label="Account Name" value={form.provider_account?.name || ''} onChange={v => setForm({ ...form, provider_account: { ...form.provider_account, name: v } })} required />
                   <Select label="Provider" value={form.provider_account?.provider || 'exotel'} onChange={v => setForm({ ...form, provider_account: { ...form.provider_account, provider: v } })} options={[
                     { value: 'exotel', label: 'Exotel' },
-                    { value: 'tata', label: 'Tata Tele' },
                     { value: 'twilio', label: 'Twilio' },
                   ]} />
                   <Field type="password" label={form.provider_account?.provider === 'tata' ? 'Click-to-Call Support API Key' : 'API Key / Auth Token'} value={form.provider_account?.api_key || ''} onChange={v => setForm({ ...form, provider_account: { ...form.provider_account, api_key: v } })} required />

@@ -39,7 +39,7 @@ export default function SuperAdminAuditHistory({ apiFetch }) {
         inputMode="numeric" onSearch={value => setFilter({ ...filter, orgID: value.trim(), pages: [0] })} />
       <Select aria-label="Event category" value={filter.category} style={{ width: 160 }}
         onChange={category => setFilter({ ...filter, category, pages: [0] })}
-        options={[['', 'All events'], ['organization', 'Organizations'], ['admin', 'Admin access'], ['billing', 'Billing']]
+        options={[['', 'All events'], ['organization', 'Organizations'], ['admin', 'Admin access'], ['billing', 'Billing'], ['tata', 'Tata accounts']]
           .map(([value, label]) => ({ value, label }))} />
     </Space>
     {current?.error && <Alert type="error" message={current.error} showIcon />}

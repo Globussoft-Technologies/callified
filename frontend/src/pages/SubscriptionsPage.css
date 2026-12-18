@@ -44,3 +44,34 @@
     justify-self: start;
   }
 }
+
+.tata-accounts-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.tata-accounts-search.ant-input-affix-wrapper {
+  flex: 1 1 280px;
+  max-width: 460px;
+  min-width: 0;
+  min-height: 42px;
+  padding: 8px 14px;
+  border-radius: 10px;
+  background: var(--surface-raised);
+  border-color: var(--border);
+}
+
+.tata-accounts-search .ant-input-prefix { margin-inline-end: 10px; }
+.tata-accounts-search.ant-input-affix-wrapper:focus-within {
+  border-color: #818cf8;
+  box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.08);
+}
+
+.tata-accounts-status.ant-select { width: 180px; height: 42px; }
+
+@media (max-width: 480px) {
+  .tata-accounts-search.ant-input-affix-wrapper { flex-basis: 100%; max-width: none; }
+  .tata-accounts-status.ant-select { width: 100%; }
+}

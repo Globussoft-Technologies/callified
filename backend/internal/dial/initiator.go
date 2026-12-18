@@ -177,6 +177,7 @@ func (i *Initiator) Initiate(ctx context.Context, data CallData) (string, error)
 	// campaign/org default.
 	var creds db.ExotelCreds
 	if data.ExotelAccountID > 0 {
+
 		var lookupErr error
 		if data.UserID > 0 {
 			creds, lookupErr = i.db.GetOrgOrUserExotelAccountCreds(data.ExotelAccountID, data.OrgID, data.UserID)
@@ -196,6 +197,12 @@ func (i *Initiator) Initiate(ctx context.Context, data CallData) (string, error)
 			return "", fmt.Errorf("selected provider account is inbound-only; choose an outbound account")
 		}
 		isTataProvider := creds.Provider == "tata" || creds.Provider == "smartflo" || creds.Provider == "tata_tele"
+		if isTataProvider && data.UserID > 0 {
+			allowed, err := i.db.CanUseProviderAccount(ctx, data.ExotelAccountID, data.OrgID, data.UserID)
+			if err != nil || !allowed {
+				return "", fmt.Errorf("provider account not assigned to this user")
+			}
+		}
 		if data.IsBridge && !isTataProvider && creds.Provider != "plivo" && creds.AppType != "voicebot" {
 			return "", fmt.Errorf("selected provider account is not a voicebot account; browser calls require app_type=voicebot")
 		}
@@ -230,6 +237,7 @@ func (i *Initiator) Initiate(ctx context.Context, data CallData) (string, error)
 	// Carry the Exotel app/flow type and account choice through to the webhook
 	// and hangup path so they use the same credentials used to place the call.
 	pending.AppType = creds.AppType
+	pending.TataAssignmentVersion = creds.AssignmentVersion
 	if creds.AccountID > 0 {
 		pending.ExotelAccountID = creds.AccountID
 	}
@@ -429,6 +437,13 @@ func (i *Initiator) Hangup(ctx context.Context, callSid string, campaignID int64
 		c, err := i.db.GetOrgOrUserExotelAccountCreds(pending.ExotelAccountID, pending.OrgID, pending.UserID)
 		if err != nil {
 			return fmt.Errorf("lookup call provider account: %w", err)
+		}
+		if !c.IsSet() {
+			// The account choice comes from this call's stored context, never a client ID.
+			c, err = i.db.GetCentralTataCallCreds(pending.ExotelAccountID)
+			if err != nil {
+				return fmt.Errorf("lookup central call provider account: %w", err)
+			}
 		}
 		if !c.IsSet() {
 			return fmt.Errorf("call provider account is unavailable")

@@ -83,6 +83,17 @@ func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 				writeError(w, http.StatusUnauthorized, "account disabled")
 				return
 			} else {
+				if claims.UserID == 0 {
+					deleted, err := s.db.DeletedAdminIdentity(r.Context(), claims.Subject)
+					if err != nil {
+						writeError(w, http.StatusServiceUnavailable, "could not verify session")
+						return
+					}
+					if deleted {
+						writeError(w, http.StatusUnauthorized, "sign in again")
+						return
+					}
+				}
 				ac.UserID, ac.Role = u.ID, u.Role
 			}
 		}

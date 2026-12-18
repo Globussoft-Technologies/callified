@@ -1436,18 +1436,19 @@ func coalesceStr(s, def string) string {
 //	Twilio: APIKey=Auth Token, APIToken=API Key SID, APISecret=API Secret, AccountSID, CallerID=From Phone
 //	Tata: APIKey=Bearer/API Token, CallerID=DID/Caller ID, AppID=Agent Number, Subdomain=Click-to-Call endpoint override
 type ExotelCreds struct {
-	AccountID  int64  `json:"-"`
-	Provider   string // "exotel", "twilio", "tata"/"smartflo"/"tata_tele"; empty means exotel
-	APIKey     string `json:"exotel_api_key"`
-	APIToken   string `json:"exotel_api_token"`
-	APISecret  string // Twilio only
-	AccountSID string `json:"exotel_account_sid"`
-	CallerID   string `json:"exotel_caller_id"`
-	AppID      string `json:"exotel_app_id"`
-	AppType    string `json:"exotel_app_type"`
-	Direction  string `json:"direction"`
-	Region     string `json:"exotel_region"`    // Exotel region: in, us, sg, etc.
-	Subdomain  string `json:"exotel_subdomain"` // Exotel account subdomain override
+	AssignmentVersion int64  `json:"-"`
+	AccountID         int64  `json:"-"`
+	Provider          string // "exotel", "twilio", "tata"/"smartflo"/"tata_tele"; empty means exotel
+	APIKey            string `json:"exotel_api_key"`
+	APIToken          string `json:"exotel_api_token"`
+	APISecret         string // Twilio only
+	AccountSID        string `json:"exotel_account_sid"`
+	CallerID          string `json:"exotel_caller_id"`
+	AppID             string `json:"exotel_app_id"`
+	AppType           string `json:"exotel_app_type"`
+	Direction         string `json:"direction"`
+	Region            string `json:"exotel_region"`    // Exotel region: in, us, sg, etc.
+	Subdomain         string `json:"exotel_subdomain"` // Exotel account subdomain override
 }
 
 // IsSet returns true when the minimum required fields for the provider are set.

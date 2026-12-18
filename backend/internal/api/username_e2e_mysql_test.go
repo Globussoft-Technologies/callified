@@ -24,6 +24,7 @@ import (
 	"github.com/globussoft/callified-backend/internal/db"
 	rstore "github.com/globussoft/callified-backend/internal/redis"
 	"github.com/go-sql-driver/mysql"
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 )
@@ -395,6 +396,135 @@ func TestOptionalUsernameEndToEndMySQL(t *testing.T) {
 	require.Zero(t, remaining)
 	require.NoError(t, pool.QueryRow("SELECT COUNT(*) FROM account_usernames WHERE username IN ('active.alias','live.alias')").Scan(&remaining))
 	require.Equal(t, 2, remaining)
+	t.Run("superadmin deletes only the selected tenant admin", func(t *testing.T) {
+		_, err := pool.Exec("INSERT INTO organizations (id,name) VALUES (40,'Delete Admin Fixture'),(41,'Last Admin Fixture')")
+		require.NoError(t, err)
+		target, err := database.CreateUser("remove-admin@example.invalid", hash, "Remove Admin", "Admin", 40)
+		require.NoError(t, err)
+		spare, err := database.CreateUser("keep-admin@example.invalid", hash, "Keep Admin", "Admin", 40)
+		require.NoError(t, err)
+		last, err := database.CreateUser("last-admin@example.invalid", hash, "Last Admin", "Admin", 41)
+		require.NoError(t, err)
+		_, err = pool.Exec("INSERT INTO account_usernames(email,username) VALUES ('remove-admin@example.invalid','remove.admin')")
+		require.NoError(t, err)
+		_, err = database.SaveAuditedAdminSubscription(context.Background(), 1, 40, "remove-admin@example.invalid", time.Now().Add(time.Hour), "standard", true, nil)
+		require.NoError(t, err)
+		oldToken := login("remove.admin", 200)["access_token"].(string)
+		legacy, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwtClaims{RegisteredClaims: jwt.RegisteredClaims{Subject: "remove-admin@example.invalid", ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour))}, OrgID: 40, Role: "Admin"}).SignedString([]byte(srv.cfg.JWTSecret))
+		require.NoError(t, err)
+		path := fmt.Sprintf("/api/admin/organizations/40/admins/%d", target)
+		body := map[string]any{"password": password}
+		for _, tc := range []struct {
+			token, path string
+			body        any
+			want        int
+		}{
+			{"", path, body, 401}, {at, path, body, 403}, {st, path, nil, 400},
+			{st, path, map[string]any{"password": "incorrect"}, 403},
+			{st, fmt.Sprintf("/api/admin/organizations/41/admins/%d", target), body, 404},
+			{st, "/api/admin/organizations/1/admins/1", body, 403},
+			{st, fmt.Sprintf("/api/admin/organizations/41/admins/%d", last), body, 409},
+		} {
+			code, data := request("DELETE", tc.path, tc.body, tc.token)
+			require.Equal(t, tc.want, code, data)
+		}
+		code, data := request("DELETE", path, body, st)
+		require.Equal(t, 409, code, data)
+		require.NoError(t, database.TransferTenantAdminSubscription(context.Background(), 40, target, spare, 1))
+		result, err := pool.Exec("INSERT INTO org_exotel_accounts(org_id,user_id,provider,name,api_key,api_token) VALUES (40,?,'tata','Personal synthetic account','synthetic','synthetic')", target)
+		require.NoError(t, err)
+		accountID, err := result.LastInsertId()
+		require.NoError(t, err)
+		code, data = request("DELETE", path, body, st)
+		require.Equal(t, 409, code, data)
+		_, err = pool.Exec("DELETE FROM org_exotel_accounts WHERE id=? AND org_id=40", accountID)
+		require.NoError(t, err)
+		_, err = pool.Exec("INSERT INTO password_reset_tokens(user_id,token,expires_at) VALUES (?,'delete-admin-synthetic-reset',DATE_ADD(NOW(),INTERVAL 1 HOUR))", target)
+		require.NoError(t, err)
+		_, err = pool.Exec("CREATE TRIGGER fail_admin_delete_audit BEFORE INSERT ON superadmin_audit_events FOR EACH ROW BEGIN IF NEW.action LIKE 'admin.deleted:%' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='synthetic audit failure'; END IF; END")
+		require.NoError(t, err)
+		code, _ = request("DELETE", path, body, st)
+		require.Equal(t, 500, code)
+		code, _ = request("GET", "/api/auth/me", nil, oldToken)
+		require.Equal(t, 200, code)
+		_, err = pool.Exec("DROP TRIGGER fail_admin_delete_audit")
+		require.NoError(t, err)
+		code, data = request("DELETE", path, body, st)
+		require.Equal(t, 200, code, data)
+		require.Equal(t, true, data["admin_deleted"])
+		removed, err := database.GetUserByEmail("remove-admin@example.invalid")
+		require.NoError(t, err)
+		require.Nil(t, removed)
+		require.False(t, database.UserSessionValid(context.Background(), target, 0))
+		var count int
+		require.NoError(t, pool.QueryRow("SELECT COUNT(*) FROM password_reset_tokens WHERE user_id=?", target).Scan(&count))
+		require.Zero(t, count)
+		require.NoError(t, pool.QueryRow("SELECT COUNT(*) FROM account_usernames WHERE email='remove-admin@example.invalid'").Scan(&count))
+		require.Zero(t, count)
+		require.NoError(t, pool.QueryRow("SELECT COUNT(*) FROM users WHERE id=? AND org_id=40", spare).Scan(&count))
+		require.Equal(t, 1, count)
+		require.NoError(t, pool.QueryRow("SELECT COUNT(*) FROM admin_subscription_owners WHERE owner_user_id=? AND owner_org_id=40", spare).Scan(&count))
+		require.Equal(t, 1, count)
+		code, _ = request("GET", "/api/auth/me", nil, oldToken)
+		require.Equal(t, 401, code)
+		code, _ = request("DELETE", path, body, st)
+		require.Equal(t, 404, code)
+		recreated, err := database.CreateUser("remove-admin@example.invalid", hash, "Recreated Admin", "Admin", 40)
+		require.NoError(t, err)
+		require.NotEqual(t, target, recreated)
+		fresh, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwtClaims{RegisteredClaims: jwt.RegisteredClaims{Subject: "remove-admin@example.invalid", ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour))}, OrgID: 40, UserID: recreated, Role: "Admin"}).SignedString([]byte(srv.cfg.JWTSecret))
+		require.NoError(t, err)
+		code, _ = request("GET", "/api/auth/me", nil, fresh)
+		require.Equal(t, 200, code)
+		code, _ = request("GET", "/api/auth/me", nil, oldToken)
+		require.Equal(t, 401, code)
+		code, _ = request("GET", "/api/auth/me", nil, legacy)
+		require.Equal(t, 401, code)
+		_, err = pool.Exec("UPDATE users SET is_active=0 WHERE id=?", recreated)
+		require.NoError(t, err)
+		code, data = request("DELETE", fmt.Sprintf("/api/admin/organizations/40/admins/%d", recreated), body, st)
+		require.Equal(t, 200, code, data)
+		agentID, err := database.CreateUser("remove-admin@example.invalid", hash, "Reused Email Agent", "Agent", 40)
+		require.NoError(t, err)
+		require.NotEqual(t, target, agentID)
+		agentLogin := login("remove-admin@example.invalid", 200)
+		require.Equal(t, "Agent", agentLogin["user"].(map[string]any)["role"])
+		code, _ = request("GET", "/api/auth/me", nil, oldToken)
+		require.Equal(t, 401, code)
+		code, _ = request("GET", "/api/auth/me", nil, legacy)
+		require.Equal(t, 401, code)
+	})
+	t.Run("parallel deletions retain an active admin", func(t *testing.T) {
+		_, err := pool.Exec("INSERT INTO organizations(id,name) VALUES (42,'Parallel Delete Fixture')")
+		require.NoError(t, err)
+		ids := make([]int64, 2)
+		for i := range ids {
+			ids[i], err = database.CreateUser(fmt.Sprintf("parallel-delete-%d@example.invalid", i), hash, "Parallel Admin", "Admin", 42)
+			require.NoError(t, err)
+		}
+		start := make(chan struct{})
+		results := make(chan error, 2)
+		for _, id := range ids {
+			go func(id int64) {
+				<-start
+				results <- database.DeleteTenantAdmin(context.Background(), 42, id, 1, "super@example.invalid")
+			}(id)
+		}
+		close(start)
+		success := 0
+		for range ids {
+			err := <-results
+			if err == nil {
+				success++
+			} else {
+				require.ErrorIs(t, err, db.ErrLastActiveTenantAdmin)
+			}
+		}
+		require.Equal(t, 1, success)
+		var count int
+		require.NoError(t, pool.QueryRow("SELECT COUNT(*) FROM users WHERE org_id=42 AND is_active=1 AND role='Admin'").Scan(&count))
+		require.Equal(t, 1, count)
+	})
 	// Persist browser-test connection details, with synthetic accounts only.
 	if ready := os.Getenv("CALLIFIED_USERNAME_E2E_READY"); ready != "" {
 		raw, _ := json.Marshal(map[string]any{"url": httpServer.URL, "password": password, "admin_email": "admin@example.invalid", "super_email": "super@example.invalid", "schema": schema})

@@ -7,9 +7,9 @@ import AppSelect from '../components/common/AppSelect';
 import PlivoInboundSetup from '../components/PlivoInboundSetup';
 
 const T = {
-  bg: '#f4f5f9', card: '#ffffff', border: '#e5e7eb',
+  bg: 'var(--surface-muted)', card: 'var(--surface-raised)', border: 'var(--border)',
   accent: '#6366f1', red: '#ef4444', green: '#10b981',
-  text: '#111827', sub: '#374151', muted: '#9ca3af',
+  text: 'var(--text-primary)', sub: 'var(--text-secondary)', muted: 'var(--text-secondary)',
   font: "'DM Sans', sans-serif", mono: "'DM Mono', monospace",
 };
 
@@ -20,7 +20,7 @@ const card = {
 
 const inputStyle = {
   padding: '8px 12px', border: `1px solid ${T.border}`, borderRadius: 8,
-  fontSize: 13, fontFamily: T.font, color: T.text, background: '#fff',
+  fontSize: 13, fontFamily: T.font, color: T.text, background: 'var(--surface-raised)',
   outline: 'none', width: '100%', boxSizing: 'border-box',
 };
 
@@ -54,11 +54,15 @@ const PROVIDER_LABELS = {
   twilio: 'Twilio',
 };
 
-export default function ExotelAccountsPage({ tourFormMode = null, tourActive = false }) {
-  const { apiFetch } = useAuth();
+export default function ExotelAccountsPage({ tourFormMode = null, tourActive = false, central = false, embedded = false, showAccountList = true, onSaved = null, onFormClose = null }) {
+  const { apiFetch, hasPermission } = useAuth();
+  const apiBase = `${API_URL}/${central ? 'admin/tata-accounts' : 'exotel-accounts'}`;
+  const canTataOutbound = central || hasPermission('provider_accounts.tata_outbound');
+  const canOther = !central && hasPermission('provider_accounts.global');
   const [accounts, setAccounts] = useState([]);
   const [loading, setLoading] = useState(true);
   const [form, setForm] = useState(EMPTY_FORM);
+  const canTata = form.direction === 'inbound' ? canOther : canTataOutbound;
   const [editingId, setEditingId] = useState(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
@@ -84,7 +88,7 @@ export default function ExotelAccountsPage({ tourFormMode = null, tourActive = f
     setStreamSetupError('');
     setRotatingSecret(true);
     try {
-      const response = await apiFetch(`${API_URL}/exotel-accounts/${account.id}/stream-secret`, { method: 'POST' });
+      const response = await apiFetch(`${apiBase}/${account.id}/stream-secret`, { method: 'POST' });
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || 'Could not generate stream secret');
       setStreamSetup({ ...data, name: account.name });
@@ -94,7 +98,7 @@ export default function ExotelAccountsPage({ tourFormMode = null, tourActive = f
   };
   const checkStreamVerification = async () => {
     try {
-      const response = await apiFetch(`${API_URL}/exotel-accounts/${secretAccount.id}/stream-readiness`);
+      const response = await apiFetch(`${apiBase}/${secretAccount.id}/stream-readiness`);
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || 'Could not check verification');
       setStreamVerified(data.verified);
@@ -116,20 +120,21 @@ export default function ExotelAccountsPage({ tourFormMode = null, tourActive = f
   const fetchAccounts = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await apiFetch(`${API_URL}/exotel-accounts`);
+      const res = await apiFetch(`${apiBase}`);
       const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Could not load accounts");
       setAccounts(Array.isArray(data) ? data : []);
     } catch (e) {
-      console.error(e);
+      setError(e.message);
     } finally {
       setLoading(false);
     }
-  }, [apiFetch]);
+  }, [apiFetch, apiBase]);
 
   useEffect(() => { fetchAccounts(); }, [fetchAccounts]);
 
   const openAdd = (direction = 'outbound') => {
-    setForm({ ...EMPTY_FORM, provider: direction === 'inbound' ? 'tata' : 'exotel', direction });
+    setForm({ ...EMPTY_FORM, provider: central || !canOther || direction === 'inbound' ? 'tata' : 'exotel', direction });
     setEditingId(null);
     setError('');
     setShowForm(true);
@@ -157,7 +162,7 @@ export default function ExotelAccountsPage({ tourFormMode = null, tourActive = f
     setShowApiKey(false);
     setShowApiToken(false);
   };
-  const closeForm = () => { setShowForm(false); setEditingId(null); setForm({ ...EMPTY_FORM }); setError(''); setShowApiKey(false); setShowApiToken(false); };
+  const closeForm = () => { setShowForm(false); setEditingId(null); setForm({ ...EMPTY_FORM }); setError(''); setShowApiKey(false); setShowApiToken(false); onFormClose?.(); };
 
   useEffect(() => {
     if (tourFormMode) {
@@ -180,6 +185,7 @@ export default function ExotelAccountsPage({ tourFormMode = null, tourActive = f
   const handleSave = async (e) => {
     e.preventDefault();
     if (tourActive) return;
+    if (form.provider === 'tata' && !canTata) { setError('Access denied.'); return; }
     const { provider, name, api_key, api_token, api_secret, account_sid, caller_id } = form;
     if (!name.trim()) { setError('Account name is required.'); return; }
     if (provider === 'twilio') {
@@ -215,8 +221,8 @@ export default function ExotelAccountsPage({ tourFormMode = null, tourActive = f
           : form;
       const method = editingId ? 'PUT' : 'POST';
       const url = editingId
-        ? `${API_URL}/exotel-accounts/${editingId}`
-        : `${API_URL}/exotel-accounts`;
+        ? `${apiBase}/${editingId}`
+        : `${apiBase}`;
       const res = await apiFetch(url, {
         method,
         headers: { 'Content-Type': 'application/json' },
@@ -228,6 +234,7 @@ export default function ExotelAccountsPage({ tourFormMode = null, tourActive = f
       }
       closeForm();
       fetchAccounts();
+      onSaved?.();
     } catch (e) {
       setError(e.message);
     } finally {
@@ -239,10 +246,11 @@ export default function ExotelAccountsPage({ tourFormMode = null, tourActive = f
     if (tourActive) return;
     if (!window.confirm('Delete this provider account?')) return;
     try {
-      await apiFetch(`${API_URL}/exotel-accounts/${id}`, { method: 'DELETE' });
+      const res=await apiFetch(`${apiBase}/${id}`, { method: 'DELETE' });
+      if(!res.ok) { const data=await res.json(); throw new Error(data.error || 'Could not delete account'); }
       fetchAccounts();
     } catch (e) {
-      console.error(e);
+      setError(e.message);
     }
   };
 
@@ -250,22 +258,23 @@ export default function ExotelAccountsPage({ tourFormMode = null, tourActive = f
   const isTata = form.provider === 'tata';
   const isTwilio = form.provider === 'twilio';
   const isInbound = form.direction === 'inbound';
+  const tataAccessDenied = isTata && !canTata;
 
   return (
-    <div style={{ padding: '28px 32px', maxWidth: 900, margin: '0 auto', fontFamily: T.font, background: T.bg, minHeight: '100%' }}>
+    <div style={{ padding: embedded ? 0 : 'clamp(12px, 3vw, 28px)', maxWidth: embedded ? 'none' : 900, margin: '0 auto', fontFamily: T.font, background: embedded ? 'transparent' : T.bg, minHeight: embedded ? 0 : '100%' }}>
 
       {/* Header */}
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '1.5rem' }}>
+      {!embedded && <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: 12, marginBottom: '1.5rem' }}>
         <div>
           <h2 style={{ margin: 0, color: T.text, fontSize: '1.4rem', fontWeight: 700, display: 'flex', alignItems: 'center', gap: 8 }}>
-            <AppIcon name="phone" /> Provider Accounts
+            <AppIcon name="phone" /> {central ? 'Tata Tele Outbound Accounts' : 'Provider Accounts'}
           </h2>
           <p style={{ margin: '4px 0 0', color: T.muted, fontSize: '0.85rem' }}>
-            Save calling provider credentials and select one per campaign.
+            {central ? 'Configure outgoing Tata numbers once, then assign them to organizations.' : 'Use assigned numbers, or configure your own accounts when permitted.'}
           </p>
         </div>
         <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
-          <button data-tour="provider-account-add" onClick={() => openAdd('outbound')}
+          <button disabled={!canTata && !canOther} data-tour="provider-account-add" onClick={() => openAdd('outbound')}
             style={{
               background: 'linear-gradient(135deg, #6366f1, #8b5cf6)',
               border: 'none', borderRadius: 8, color: '#fff',
@@ -275,8 +284,9 @@ export default function ExotelAccountsPage({ tourFormMode = null, tourActive = f
             + Add Account
           </button>
         </div>
-      </div>
+      </div>}
 
+      {error && !showForm && <p role="alert" style={{color:T.red}}>{error}</p>}
       {/* Add / Edit Form */}
       {showForm && (
         <div style={{ ...card, padding: '1.5rem', marginBottom: '1.5rem' }}>
@@ -292,14 +302,14 @@ export default function ExotelAccountsPage({ tourFormMode = null, tourActive = f
                 {[
                   { id: 'outbound', label: 'Outbound' },
                   { id: 'inbound', label: 'Inbound' },
-                ].map(d => (
+                ].filter(d => !central || d.id === 'outbound').map(d => (
                   <button key={d.id} type="button"
-                    onClick={() => setForm(f => ({ ...f, direction: d.id, provider: d.id === 'inbound' && f.provider !== 'plivo' ? 'tata' : f.provider }))}
+                    onClick={() => setForm(f => ({ ...f, direction: d.id, provider: central ? 'tata' : d.id === 'inbound' ? (f.provider === 'plivo' ? 'plivo' : canOther ? 'tata' : f.provider) : f.provider === 'tata' && !canTataOutbound ? 'exotel' : f.provider }))}
                     style={{
                       padding: '7px 18px', borderRadius: 8, fontSize: 13, fontWeight: 700,
                       fontFamily: T.font, cursor: 'pointer',
                       border: form.direction === d.id ? `2px solid ${d.id === 'inbound' ? T.green : T.accent}` : `1px solid ${T.border}`,
-                      background: form.direction === d.id ? (d.id === 'inbound' ? 'rgba(16,185,129,0.08)' : 'rgba(99,102,241,0.08)') : '#fff',
+                      background: form.direction === d.id ? (d.id === 'inbound' ? 'rgba(16,185,129,0.08)' : 'rgba(99,102,241,0.08)') : 'var(--surface-raised)',
                       color: form.direction === d.id ? (d.id === 'inbound' ? '#059669' : T.accent) : T.sub,
                     }}>
                     {d.label}
@@ -308,14 +318,17 @@ export default function ExotelAccountsPage({ tourFormMode = null, tourActive = f
               </div>
               <label style={labelStyle}>Provider <span style={{ color: T.red }}>*</span></label>
               <div style={{ display: 'flex', gap: 8 }}>
-                {(isInbound ? ['tata', 'plivo'] : ['exotel', 'tata', 'plivo' /* , 'twilio' */]).map(p => (
+                {(central ? ['tata'] : (isInbound ? ['tata', 'plivo'] : ['exotel', 'tata', 'plivo'])).filter(p => p === 'tata' || canOther).map(p => (
                   <button key={p} type="button"
-                    onClick={() => setField('provider', p)}
+                    onClick={() => {
+                      setError('');
+                      setField('provider', p);
+                    }}
                     style={{
                       padding: '7px 22px', borderRadius: 8, fontSize: 13, fontWeight: 600,
                       fontFamily: T.font, cursor: 'pointer',
                       border: form.provider === p ? `2px solid ${T.accent}` : `1px solid ${T.border}`,
-                      background: form.provider === p ? 'rgba(99,102,241,0.08)' : '#fff',
+                      background: form.provider === p ? 'rgba(99,102,241,0.08)' : 'var(--surface-raised)',
                       color: form.provider === p ? T.accent : T.sub,
                     }}>
                     {PROVIDER_LABELS[p] || p}
@@ -324,6 +337,25 @@ export default function ExotelAccountsPage({ tourFormMode = null, tourActive = f
               </div>
             </div>
 
+            {tataAccessDenied ? (
+              <section role="status" aria-label="Tata access denied" style={{
+                minHeight: 220, padding: '28px 20px', boxSizing: 'border-box',
+                borderRadius: 8, border: `1px solid ${T.border}`, background: 'var(--surface-muted)',
+                color: T.text, textAlign: 'center', display: 'flex', flexDirection: 'column',
+                alignItems: 'center', justifyContent: 'center', gap: 10,
+              }}>
+                <AppIcon name="shield" style={{ fontSize: 30, color: T.accent }} />
+                <h3 style={{ margin: 0, fontSize: 16, fontWeight: 700 }}>Access denied</h3>
+                <p style={{ margin: 0, maxWidth: 380, color: T.sub, fontSize: 13, lineHeight: 1.6 }}>
+                  Contact your superadmin to enable Tata outgoing account setup.
+                </p>
+                <button type="button" onClick={closeForm} style={{
+                  marginTop: 8, padding: '8px 16px', borderRadius: 8,
+                  border: `1px solid ${T.border}`, background: T.card, color: T.sub, cursor: 'pointer',
+                  fontSize: 13, fontWeight: 600, fontFamily: T.font,
+                }}>Cancel</button>
+              </section>
+            ) : <>
             {/* Account Name */}
             <div data-tour="provider-account-name" style={{ marginBottom: '1rem' }}>
               <label style={labelStyle}>Account Name <span style={{ color: T.red }}>*</span></label>
@@ -525,7 +557,7 @@ export default function ExotelAccountsPage({ tourFormMode = null, tourActive = f
             )}
 
             {error && (
-              <div style={{
+              <div role="alert" style={{
                 marginBottom: '1rem', padding: '8px 12px', borderRadius: 8,
                 background: 'rgba(239,68,68,0.06)', border: `1px solid rgba(239,68,68,0.25)`,
                 color: T.red, fontSize: '0.83rem',
@@ -544,7 +576,7 @@ export default function ExotelAccountsPage({ tourFormMode = null, tourActive = f
               </button>
               <button type="button" onClick={closeForm}
                 style={{
-                  background: '#fff', border: `1px solid ${T.border}`,
+                  background: 'var(--surface-raised)', border: `1px solid ${T.border}`,
                   borderRadius: 8, color: T.sub,
                   padding: '8px 16px', cursor: 'pointer',
                   fontSize: 13, fontFamily: T.font,
@@ -552,6 +584,7 @@ export default function ExotelAccountsPage({ tourFormMode = null, tourActive = f
                 Cancel
               </button>
             </div>
+            </>}
           </form>
         </div>
       )}
@@ -562,7 +595,7 @@ export default function ExotelAccountsPage({ tourFormMode = null, tourActive = f
           <p>Generating a new secret replaces the previous one and blocks outbound calls until the new secret is verified.</p>
           <p>Save the new header in Tata, then run Tata’s endpoint test. An authenticated request verifies the secret; sample-number errors can still fail the routing test. Verification confirms the header, not the entire call routing.</p>
           <button type="button" onClick={checkStreamVerification}>Check verification</button>
-          {streamVerified !== null && <p role="status">{streamVerified ? 'Current secret verified. Outbound dialing is enabled.' : 'Current secret not verified. Outbound dialing is blocked.'}</p>}
+          {streamVerified !== null && <p role="status">{streamVerified ? (central && !secretAccount.assigned_org_ids?.length ? 'Current secret verified. Assign this number to enable outbound calling.' : 'Current secret verified. Outbound dialing is enabled.') : 'Current secret not verified. Outbound dialing is blocked.'}</p>}
           {streamSetupError && <p role="alert" style={{ color: T.red }}>{streamSetupError}</p>}
           {streamSetup && <>
             <p>Copy this secret now; it is shown only once. In Tata Voice Bot, select Dynamic and POST.</p>
@@ -581,7 +614,7 @@ export default function ExotelAccountsPage({ tourFormMode = null, tourActive = f
         </section>
       </div>}
       {/* Accounts list */}
-      <div data-tour="provider-account-list">
+      {showAccountList && <div data-tour="provider-account-list">
       {loading ? (
         <div style={{ color: T.muted, textAlign: 'center', padding: '2rem' }}>Loading…</div>
       ) : accounts.length === 0 ? (
@@ -596,9 +629,9 @@ export default function ExotelAccountsPage({ tourFormMode = null, tourActive = f
           {accounts.map((a, index) => {
             const badge = PROVIDER_BADGE[a.provider] || PROVIDER_BADGE.exotel;
             return (
-              <div key={a.id} style={{ ...card, padding: '14px 18px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
+              <div key={a.id} style={{ ...card, padding: '14px 18px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12 }}>
                 <div>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 4 }}>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8, marginBottom: 4 }}>
                     <span style={{ color: T.text, fontWeight: 700, fontSize: '0.95rem' }}>{a.name}</span>
                     <span style={{
                       fontSize: 11, fontWeight: 700, padding: '2px 8px', borderRadius: 20,
@@ -611,42 +644,43 @@ export default function ExotelAccountsPage({ tourFormMode = null, tourActive = f
                       border: `1px solid ${(a.direction || 'outbound') === 'inbound' ? 'rgba(16,185,129,0.25)' : 'rgba(99,102,241,0.25)'}`,
                     }}>{(a.direction || 'outbound') === 'inbound' ? 'Inbound' : 'Outbound'}</span>
                   </div>
-                  {a.provider === 'tata' && (a.direction || 'outbound') !== 'inbound' && (!a.api_token || a.api_token === a.api_key) && (
+                  {a.can_configure !== false && a.provider === 'tata' && (a.direction || 'outbound') !== 'inbound' && (!a.api_token || a.api_token === a.api_key) && (
                     <div role="status" style={{ color: '#d97706', fontSize: 12, marginTop: 6 }}>Review Smartflo credentials before outbound calling.</div>
                   )}
                   <div style={{ color: T.muted, fontSize: '0.78rem', display: 'flex', gap: '16px', flexWrap: 'wrap' }}>
                     {a.provider !== 'tata' && <span>Account: <span style={{ color: T.sub, fontFamily: T.mono }}>{a.account_sid}</span></span>}
                     <span>{a.provider === 'tata' ? ((a.direction || 'outbound') === 'inbound' ? 'Inbound DID' : 'DID') : 'Caller'}: <span style={{ color: T.sub, fontFamily: T.mono }}>{a.caller_id}</span></span>
-                    {a.app_id && <span>App: <span style={{ color: T.sub, fontFamily: T.mono }}>{a.app_id}</span></span>}
+                    {a.provider !== 'tata' && a.app_id && <span>App: <span style={{ color: T.sub, fontFamily: T.mono }}>{a.app_id}</span></span>}
                     {a.provider === 'tata' && (a.direction || 'outbound') !== 'inbound' && a.app_id && <span>Agent: <span style={{ color: T.sub, fontFamily: T.mono }}>{a.app_id}</span></span>}
                     {a.provider === 'exotel' && <span>Type: <span style={{ color: T.sub, fontFamily: T.mono }}>{a.app_type || 'exoml'}</span></span>}
                     {a.provider === 'tata' && a.subdomain && <span>Endpoint: <span style={{ color: T.sub, fontFamily: T.mono }}>{a.subdomain}</span></span>}
                     {a.provider === 'exotel' && (a.region || a.subdomain) && <span>Cluster: <span style={{ color: T.sub, fontFamily: T.mono }}>{a.subdomain ? a.subdomain + '.exotel.com' : (a.region ? 'api.' + a.region + '.exotel.com' : 'api.exotel.com')}</span></span>}
-                    <span>Key: <span style={{ color: T.sub, fontFamily: T.mono }}>{a.api_key.slice(0, 8)}…</span></span>
+                    {a.can_configure !== false && <span>Key: <span style={{ color: T.sub, fontFamily: T.mono }}>{a.api_key?.slice(0, 8)}…</span></span>}
+                    {a.is_central && <span>{central ? (a.assigned_org_ids?.length ? `Assigned to ${a.assigned_org_ids.length} organization${a.assigned_org_ids.length === 1 ? '' : 's'}` : 'Unassigned') : 'Managed by superadmin'}</span>}
                   </div>
                   {a.provider === 'plivo' && <PlivoInboundSetup accountId={a.id} />}
                 </div>
-                <div style={{ display: 'flex', gap: '8px', flexShrink: 0 }}>
-                  {['tata', 'smartflo', 'tata_tele'].includes(a.provider) && <button type="button" onClick={() => { setSecretAccount(a); setStreamVerified(null); setStreamSetup(null); setStreamSetupError(''); }} style={{ background: 'rgba(99,102,241,0.08)', border: '1px solid rgba(99,102,241,0.25)', borderRadius: 6, color: T.accent, padding: '5px 14px', cursor: 'pointer', fontSize: 12, fontWeight: 600, fontFamily: T.font }}><AppIcon name="shield" /> Stream security</button>}
-                  <button data-tour={index === 0 ? 'provider-account-edit' : undefined} onClick={() => openEdit(a)}
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', flexShrink: 0 }}>
+                  {a.can_configure !== false && ['tata', 'smartflo', 'tata_tele'].includes(a.provider) && <button type="button" onClick={() => { setSecretAccount(a); setStreamVerified(null); setStreamSetup(null); setStreamSetupError(''); }} style={{ background: 'rgba(99,102,241,0.08)', border: '1px solid rgba(99,102,241,0.25)', borderRadius: 6, color: T.accent, padding: '5px 14px', cursor: 'pointer', fontSize: 12, fontWeight: 600, fontFamily: T.font }}><AppIcon name="shield" /> Stream security</button>}
+                  {a.can_configure !== false && <button data-tour={index === 0 ? 'provider-account-edit' : undefined} onClick={() => openEdit(a)}
                     style={{
                       background: 'rgba(99,102,241,0.08)', border: `1px solid rgba(99,102,241,0.25)`,
                       borderRadius: 6, color: T.accent, padding: '5px 14px',
                       cursor: 'pointer', fontSize: 12, fontWeight: 600, fontFamily: T.font,
-                    }}>Edit</button>
-                  <button onClick={() => handleDelete(a.id)}
+                    }}>Edit</button>}
+                  {a.can_configure !== false && <button disabled={central && Boolean(a.assigned_org_ids?.length)} title={central && a.assigned_org_ids?.length ? "Unselect this number from all organizations before deleting" : undefined} onClick={() => handleDelete(a.id)}
                     style={{
                       background: 'rgba(239,68,68,0.06)', border: `1px solid rgba(239,68,68,0.2)`,
                       borderRadius: 6, color: T.red, padding: '5px 14px',
                       cursor: 'pointer', fontSize: 12, fontWeight: 600, fontFamily: T.font,
-                    }}>Delete</button>
+                    }}>Delete</button>}
                 </div>
               </div>
             );
           })}
         </div>
       )}
-      </div>
+      </div>}
     </div>
   );
 }

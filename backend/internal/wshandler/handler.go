@@ -158,6 +158,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "invalid stream ticket", http.StatusUnauthorized)
 			return
 		}
+		if h.db != nil && !verifiedTata.Inbound {
+			owned, err := h.db.TataAccountBelongsToOrg(r.Context(), verifiedTata.AccountID, verifiedTata.Pending.OrgID, verifiedTata.AssignmentVersion)
+			if err != nil || !owned {
+				http.Error(w, "Tata account assignment changed", http.StatusForbidden)
+				return
+			}
+		}
 		// All session settings must come from authenticated state, never query parameters.
 		q = url.Values{}
 	}

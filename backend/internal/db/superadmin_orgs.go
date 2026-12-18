@@ -63,7 +63,7 @@ func (d *DB) GetSuperAdminOrgProfile(ctx context.Context, id int64) (*SuperAdmin
 	}
 	p.OrganizationDeletionPreview = *base
 	err = d.pool.QueryRowContext(ctx, `SELECT COALESCE(c.balance_paise,0),
-		(SELECT COUNT(*) FROM org_exotel_accounts a WHERE a.org_id=o.id),COALESCE(r.reason,''),
+		(SELECT COUNT(*) FROM org_exotel_accounts a WHERE (a.is_central=0 AND a.org_id=o.id) OR (a.is_central=1 AND EXISTS(SELECT 1 FROM tata_account_organizations ta WHERE ta.account_id=a.id AND ta.org_id=o.id AND ta.active=1))),COALESCE(r.reason,''),
 		COALESCE(DATE_FORMAT(r.requested_at,'%Y-%m-%dT%H:%i:%sZ'),'')
 		FROM organizations o LEFT JOIN org_credits c ON c.org_id=o.id
 		LEFT JOIN organization_retirements r ON r.org_id=o.id WHERE o.id=?`, id).
